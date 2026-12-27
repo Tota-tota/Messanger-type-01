@@ -18,7 +18,7 @@ function seed(room, text) {
 }
 
 export function cleanText(value, max = 1200) {
-  return String(value ?? '').trim().replace(/\s{3,}/g, '  ').slice(0, max);
+  return typeof value === 'string' ? value.trim().replace(/\s{3,}/g, '  ').slice(0, max) : '';
 }
 
 export function publicRooms() {
@@ -36,14 +36,16 @@ export function createApp() {
 export function createChatServer() {
   const app = createApp();
   const httpServer = createServer(app);
-  const io = new Server(httpServer, { cors: { origin: false } });
+  const io = new Server(httpServer, { cors: { origin: false }, maxHttpBufferSize: 8192 });
 
   const sendPresence = () => io.emit('presence', { online: users.size });
 
   io.on('connection', (socket) => {
-    socket.on('join', ({ name, room = 'general' } = {}, reply = () => {}) => {
+    socket.on('join', (payload, ack) => {
+      const { name, room: requestedRoom } = payload ?? {};
+      const reply = typeof ack === 'function' ? ack : () => {};
+      const room = rooms.has(requestedRoom) ? requestedRoom : 'general';
       const safeName = cleanText(name, 24) || 'Гость';
-      if (!rooms.has(room)) room = 'general';
       const previous = users.get(socket.id);
       if (previous) socket.leave(previous.room);
       users.set(socket.id, { name: safeName, room });
@@ -52,7 +54,9 @@ export function createChatServer() {
       sendPresence();
     });
 
-    socket.on('message', ({ text } = {}, reply = () => {}) => {
+    socket.on('message', (payload, ack) => {
+      const { text } = payload ?? {};
+      const reply = typeof ack === 'function' ? ack : () => {};
       const user = users.get(socket.id);
       const safeText = cleanText(text);
       if (!user || !safeText) return reply({ ok: false, error: 'Пустое сообщение' });
@@ -72,7 +76,8 @@ export function createChatServer() {
       if (user) socket.to(user.room).emit('typing', { name: user.name, active: Boolean(active) });
     });
 
-    socket.on('react', ({ messageId, emoji } = {}) => {
+    socket.on('react', (payload) => {
+      const { messageId, emoji } = payload ?? {};
       const user = users.get(socket.id);
       if (!user || !['👍', '❤️', '🔥'].includes(emoji)) return;
       const message = rooms.get(user.room).find((item) => item.id === messageId);
