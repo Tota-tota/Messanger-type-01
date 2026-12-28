@@ -91,7 +91,7 @@ export function createChatServer(db) {
       Math.max(0, socket.data.account.expires_at.getTime() - Date.now()));
     expires.unref();
     async function markRead(room, through) {
-      const { rowCount } = await db.query(`
+      const { rows } = await db.query(`
         UPDATE pulse_dialogs d
         SET first_read = CASE WHEN d.first_name = $2 THEN m.sequence ELSE d.first_read END,
             second_read = CASE WHEN d.second_name = $2 THEN m.sequence ELSE d.second_read END
@@ -99,8 +99,13 @@ export function createChatServer(db) {
         WHERE d.room = $1 AND m.room = d.room AND m.id = $3
           AND ((d.first_name = $2 AND d.first_read < m.sequence)
             OR (d.second_name = $2 AND d.second_read < m.sequence))
+        RETURNING m.sequence AS through,
+          CASE WHEN d.first_name = $2 THEN d.second_name ELSE d.first_name END AS peer
       `, [room, name, through]);
-      if (rowCount) io.to(`account:${name}`).emit('dialogs:changed');
+      if (rows.length) {
+        io.to(`account:${name}`).emit('dialogs:changed');
+        io.to(`account:${rows[0].peer}`).emit('dialog:receipt', { room, through: rows[0].through });
+      }
     }
 
     async function historyPage(room, before) {
@@ -111,7 +116,7 @@ export function createChatServer(db) {
       );
       const page = rows.slice(0, MAX_MESSAGES).reverse();
       return {
-        messages: page.map(({ body }) => body),
+        messages: page.map(({ body, sequence }) => room.startsWith('dm:') ? { ...body, sequence } : body),
         nextCursor: rows.length > MAX_MESSAGES ? page[0].sequence : null,
       };
     }
@@ -121,6 +126,14 @@ export function createChatServer(db) {
       if (!socket.connected || version !== joinVersion) return reply({ ok: false });
       const latest = page.messages.at(-1);
       if (peer && latest) await markRead(room, latest.id);
+      let readThrough = null;
+      if (peer) {
+        const { rows } = await db.query(`
+          SELECT CASE WHEN first_name = $2 THEN second_read ELSE first_read END AS through
+          FROM pulse_dialogs WHERE room = $1
+        `, [room, name]);
+        readThrough = rows[0].through;
+      }
       if (!socket.connected || version !== joinVersion) return reply({ ok: false });
       const previous = users.get(socket.id);
       if (previous) socket.leave(previous.room);
@@ -129,7 +142,7 @@ export function createChatServer(db) {
       reply({
         ok: true, room, peer,
         messages: [...(rooms.get(room) ?? []), ...page.messages],
-        nextCursor: peer ? page.nextCursor : null,
+        nextCursor: peer ? page.nextCursor : null, readThrough,
       });
       sendPresence();
     }
@@ -220,9 +233,9 @@ export function createChatServer(db) {
         id: crypto.randomUUID(), room: user.room, text: safeText, name: user.name,
         color: colorFor(user.name), time: Date.now(), reactions: {},
       };
-      await db.query('INSERT INTO pulse_messages (id, room, body) VALUES ($1, $2, $3)',
+      const { rows } = await db.query('INSERT INTO pulse_messages (id, room, body) VALUES ($1, $2, $3) RETURNING sequence',
         [message.id, message.room, message]);
-      io.to(user.room).emit('message', message);
+      io.to(user.room).emit('message', user.peer ? { ...message, sequence: rows[0].sequence } : message);
       if (user.peer) io.to(`account:${name}`).to(`account:${user.peer}`).emit('dialogs:changed');
       reply({ ok: true, id: message.id });
     }));

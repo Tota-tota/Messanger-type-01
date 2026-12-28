@@ -20,6 +20,10 @@
   color: white;
   font-weight: 700;
 }
+.read-receipt {
+  color: #b9aaff;
+  font-size: .68rem;
+}
 
 #older-messages {
   align-self: center;

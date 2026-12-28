@@ -86,6 +86,7 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     assert.deepEqual((await call(sender, 'user:search', { query: bob.name.toUpperCase() })).names, [bob.name]);
     const opened = await call(sender, 'dialog:open', { peer: bob.name });
     assert.equal(opened.ok, true);
+    assert.equal(opened.readThrough, '0');
     assert.equal((await call(outsider, 'join', { room: opened.room })).ok, false);
     assert.deepEqual((await call(outsider, 'dialog:open', { peer: bob.name })).messages, []);
     const listed = once(receiver, 'dialogs:changed');
@@ -97,8 +98,10 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     assert.deepEqual((await call(outsider, 'dialogs:list')).peers, []);
     assert.deepEqual((await call(receiver, 'dialogs:list')).dialogs, [{ peer: alice.name, unread: 1 }]);
     assert.deepEqual((await call(sender, 'dialogs:list')).dialogs, [{ peer: bob.name, unread: 0 }]);
+    const receiptEvent = once(sender, 'dialog:receipt');
     const receivedHistory = await call(receiver, 'dialog:open', { peer: alice.name });
     assert.equal(receivedHistory.messages[0].id, directId);
+    assert.deepEqual((await receiptEvent)[0], { room: opened.room, through: receivedHistory.messages[0].sequence });
     assert.equal((await call(receiver, 'dialogs:list')).dialogs[0].unread, 0);
     let leaked = false;
     outsider.on('message', () => { leaked = true; });
@@ -108,7 +111,9 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     assert.equal(replyMessage.text, 'Private reply');
     assert.equal((await call(sender, 'dialogs:list')).dialogs[0].unread, 1);
     assert.equal((await call(outsider, 'dialog:read', { room: opened.room, messageId: replyMessage.id })).ok, false);
+    const liveReceipt = once(receiver, 'dialog:receipt');
     assert.equal((await call(sender, 'dialog:read', { room: opened.room, messageId: replyMessage.id })).ok, true);
+    assert.deepEqual((await liveReceipt)[0], { room: opened.room, through: replyMessage.sequence });
     assert.equal((await call(sender, 'dialogs:list')).dialogs[0].unread, 0);
     assert.deepEqual((await call(outsider, 'dialog:open', { peer: bob.name })).messages, []);
     assert.equal(leaked, false);
@@ -141,6 +146,7 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     const older = await session.timeout(2000).emitWithAck('dialog:history', { room: direct.room, before: direct.nextCursor });
     const oldest = await session.timeout(2000).emitWithAck('dialog:history', { room: direct.room, before: older.nextCursor });
     assert.equal(oldest.messages[0].id, directId);
+    assert.ok(BigInt(direct.readThrough) >= BigInt(oldest.messages[0].sequence));
     const history = await session.timeout(2000).emitWithAck('join', { room: 'general' });
     assert.equal(history.messages.find(({ id }) => id === messageId).reactions['👍'], 1);
     assert.equal((await account(second.url, 'logout', {}, aliceCookie)).status, 200);

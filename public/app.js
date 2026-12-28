@@ -13,6 +13,7 @@ const olderButton = $('#older-messages');
 let historyCursor = null;
 let dialogsRequest = 0;
 let pendingRead = null;
+const readReceipts = new Map();
 let currentName = '';
 let typingTimer;
 const descriptions = { general: 'Главный канал команды', product: 'Продукт, идеи и планы', random: 'Разговоры не по теме' };
@@ -30,6 +31,14 @@ function createMessageElement(message) {
   element.className = 'message';
   element.dataset.id = message.id;
   element.innerHTML = `<div class="message-avatar" style="background:${safe(message.color)}">${safe(initials(message.name))}</div><div><div class="message-head"><strong>${safe(message.name)}</strong><time>${time(message.time)}</time></div><p>${safe(message.text)}</p><div class="reactions">${reactionButtons(message.reactions)}</div></div>`;
+  if (currentPeer && message.name === currentName && message.sequence) {
+    const receipt = document.createElement('small');
+    receipt.className = 'read-receipt';
+    receipt.dataset.sequence = message.sequence;
+    receipt.textContent = 'Прочитано';
+    receipt.hidden = BigInt(message.sequence) > (readReceipts.get(currentRoom) ?? 0n);
+    element.querySelector('.message-head').append(receipt);
+  }
   return element;
 }
 
@@ -61,6 +70,7 @@ function join(room, peer = null) {
     }
     currentRoom = result.room;
     currentPeer = result.peer;
+    if (currentPeer && result.readThrough !== null) saveReceipt(currentRoom, result.readThrough);
     pendingRead = null;
     historyCursor = result.nextCursor;
     olderButton.hidden = !historyCursor;
@@ -78,6 +88,11 @@ function join(room, peer = null) {
     $('.sidebar').classList.remove('open');
     if (currentPeer) refreshDialogs();
   });
+}
+
+function saveReceipt(room, through) {
+  const sequence = BigInt(through);
+  if (sequence > (readReceipts.get(room) ?? 0n)) readReceipts.set(room, sequence);
 }
 
 olderButton.addEventListener('click', () => {
@@ -237,6 +252,13 @@ socket.on('message', (message) => {
   }
 });
 socket.on('dialogs:changed', refreshDialogs);
+socket.on('dialog:receipt', ({ room, through }) => {
+  saveReceipt(room, through);
+  if (room !== currentRoom) return;
+  for (const receipt of messages.querySelectorAll('.read-receipt[hidden]')) {
+    if (BigInt(receipt.dataset.sequence) <= readReceipts.get(room)) receipt.hidden = false;
+  }
+});
 socket.on('presence', ({ online }) => $('#online').textContent = online);
 socket.on('typing', ({ name, active }) => { $('#typing').textContent = active ? `${name} печатает…` : ''; });
 socket.on('reaction', ({ messageId, reactions }) => { const target = messages.querySelector(`[data-id="${CSS.escape(messageId)}"] .reactions`); if (target) target.innerHTML = reactionButtons(reactions); });
