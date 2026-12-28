@@ -111,13 +111,21 @@ export function createChatServer(db) {
 
     async function historyPage(room, before) {
       const { rows } = await db.query(
-        `SELECT sequence, body FROM pulse_messages
-         WHERE room = $1 AND ($2::bigint IS NULL OR sequence < $2)
-         ORDER BY sequence DESC LIMIT $3`, [room, before, MAX_MESSAGES + 1],
+        `SELECT m.sequence, m.body,
+           CASE WHEN original.id IS NOT NULL THEN jsonb_build_object(
+             'id', original.id, 'name', original.body->>'name',
+             'text', left(original.body->>'text', 160),
+             'revision', COALESCE((original.body->>'revision')::integer, 0)
+           ) END AS quote
+         FROM pulse_messages m
+         LEFT JOIN pulse_messages original
+           ON original.room = m.room AND original.id = (m.body->>'replyTo')::uuid
+         WHERE m.room = $1 AND ($2::bigint IS NULL OR m.sequence < $2)
+         ORDER BY m.sequence DESC LIMIT $3`, [room, before, MAX_MESSAGES + 1],
       );
       const page = rows.slice(0, MAX_MESSAGES).reverse();
       return {
-        messages: page.map(({ body, sequence }) => room.startsWith('dm:') ? { ...body, sequence } : body),
+        messages: page.map(({ body, sequence, quote }) => room.startsWith('dm:') ? { ...body, sequence, quote } : body),
         nextCursor: rows.length > MAX_MESSAGES ? page[0].sequence : null,
       };
     }
@@ -226,7 +234,7 @@ export function createChatServer(db) {
     }));
 
     socket.on('message', handle(async (payload, reply) => {
-      const { text } = payload ?? {};
+      const { text, replyTo } = payload ?? {};
       const user = users.get(socket.id);
       const safeText = cleanText(text);
       if (!user || !safeText) return reply({ ok: false, error: 'Пустое сообщение' });
@@ -234,9 +242,25 @@ export function createChatServer(db) {
         id: crypto.randomUUID(), room: user.room, text: safeText, name: user.name,
         color: colorFor(user.name), time: Date.now(), reactions: {},
       };
+      let quote = null;
+      if (replyTo != null) {
+        if (!user.peer || typeof replyTo !== 'string' || !messageIdPattern.test(replyTo)) {
+          return reply({ ok: false, error: 'Сообщение для ответа недоступно' });
+        }
+        const { rows } = await db.query(`
+          SELECT id, body->>'name' AS name, left(body->>'text', 160) AS text,
+            COALESCE((body->>'revision')::integer, 0) AS revision
+          FROM pulse_messages WHERE room = $1 AND id = $2
+        `, [user.room, replyTo]);
+        if (!rows.length || users.get(socket.id) !== user) {
+          return reply({ ok: false, error: 'Сообщение для ответа недоступно' });
+        }
+        quote = rows[0];
+        message.replyTo = quote.id;
+      }
       const { rows } = await db.query('INSERT INTO pulse_messages (id, room, body) VALUES ($1, $2, $3) RETURNING sequence',
         [message.id, message.room, message]);
-      io.to(user.room).emit('message', user.peer ? { ...message, sequence: rows[0].sequence } : message);
+      io.to(user.room).emit('message', user.peer ? { ...message, quote, sequence: rows[0].sequence } : message);
       if (user.peer) io.to(`account:${name}`).to(`account:${user.peer}`).emit('dialogs:changed');
       reply({ ok: true, id: message.id });
     }));

@@ -61,3 +61,20 @@
 .app { grid-template-rows: minmax(0, 1fr); }
 .chat, .messages { min-height: 0; }
 .messages { overflow-anchor: none; }
+.message-quote, #reply-preview {
+  background: #252038;
+  border: 0;
+  border-left: 3px solid #9e83ff;
+  border-radius: .3rem;
+  color: inherit;
+  padding: .4rem .55rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.message-quote { display: grid; gap: .15rem; max-width: 100%; cursor: pointer; }
+.message-quote:disabled { cursor: default; opacity: .75; }
+#reply-preview { margin: 0 1rem .3rem; align-items: center; justify-content: space-between; gap: .5rem; }
+#reply-preview:not([hidden]) { display: flex; }
+#reply-excerpt { font-size: .8rem; }
+#cancel-reply { border: 0; background: transparent; color: inherit; cursor: pointer; font-size: 1.2rem; }
+.message.reply-highlight { outline: 2px solid #9e83ff; outline-offset: 3px; border-radius: .35rem; }

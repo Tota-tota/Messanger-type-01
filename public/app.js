@@ -14,6 +14,8 @@ const messageManagement = $('#message-management');
 let managementTarget = null;
 const olderButton = $('#older-messages');
 let historyCursor = null;
+let replyDraft = null;
+let highlightedMessage = null;
 let dialogsRequest = 0;
 let pendingRead = null;
 const readReceipts = new Map();
@@ -38,6 +40,34 @@ function createMessageElement(message) {
   element.dataset.id = message.id;
   element.dataset.revision = message.revision ?? 0;
   element.innerHTML = `<div class="message-avatar" style="background:${safe(message.color)}">${safe(initials(message.name))}</div><div><div class="message-head"><strong>${safe(message.name)}</strong><time>${time(message.time)}</time></div><p>${safe(message.text)}</p><div class="reactions">${reactionButtons(message.reactions)}</div></div>`;
+  if (currentPeer && message.replyTo) {
+    const quote = document.createElement('button');
+    quote.type = 'button';
+    quote.className = 'message-quote';
+    quote.dataset.original = message.replyTo;
+    const originalChange = messageChanges.get(message.replyTo);
+    const original = !originalChange?.deleted && message.quote;
+    const latest = originalChange?.revision > (original?.revision ?? 0)
+      ? { ...original, text: originalChange.text }
+      : original;
+    quote.disabled = !original;
+    const author = document.createElement('strong');
+    author.textContent = original ? `@${original.name}` : 'Исходное сообщение удалено';
+    const excerpt = document.createElement('span');
+    excerpt.textContent = original ? quoteExcerpt(latest.text) : '';
+    quote.append(author, excerpt);
+    element.querySelector('p').before(quote);
+  }
+  if (currentPeer && message.sequence) {
+    const tools = document.createElement('div');
+    tools.className = 'message-tools';
+    const replyButton = document.createElement('button');
+    replyButton.type = 'button';
+    replyButton.dataset.reply = message.id;
+    replyButton.textContent = 'Ответить';
+    tools.append(replyButton);
+    element.lastElementChild.append(tools);
+  }
   if (currentPeer && message.name === currentName && message.sequence) {
     const receipt = document.createElement('small');
     receipt.className = 'read-receipt';
@@ -45,8 +75,7 @@ function createMessageElement(message) {
     receipt.textContent = 'Прочитано';
     receipt.hidden = BigInt(message.sequence) > (readReceipts.get(currentRoom) ?? 0n);
     element.querySelector('.message-head').append(receipt);
-    const tools = document.createElement('div');
-    tools.className = 'message-tools';
+    const tools = element.querySelector('.message-tools');
     for (const [action, label] of [['edit', 'Редактировать'], ['delete', 'Удалить']]) {
       const button = document.createElement('button');
       button.type = 'button';
@@ -54,7 +83,6 @@ function createMessageElement(message) {
       button.textContent = label;
       tools.append(button);
     }
-    element.lastElementChild.append(tools);
   }
   if (message.revision) showEditedLabel(element);
   return element;
@@ -91,6 +119,7 @@ function join(room, peer = null) {
     if (error || !result?.ok) return toast(result?.error || 'Не удалось открыть переписку');
     if (currentRoom !== result.room) {
       messageChanges.clear();
+      setReplyDraft(null);
       if (messageManagement.open) messageManagement.close();
       input.value = '';
       input.style.height = 'auto';
@@ -123,15 +152,14 @@ function saveReceipt(room, through) {
   if (sequence > (readReceipts.get(room) ?? 0n)) readReceipts.set(room, sequence);
 }
 
-olderButton.addEventListener('click', () => {
-  if (!historyCursor || opening || !socket.connected) return;
+async function loadEarlier() {
+  if (!historyCursor || opening || olderButton.disabled || !socket.connected) return false;
   const request = navigation;
-  const before = historyCursor;
   olderButton.disabled = true;
-  socket.timeout(8000).emit('dialog:history', { room: currentRoom, before }, (error, result) => {
-    if (request !== navigation) return;
-    olderButton.disabled = false;
-    if (error || !result?.ok) return toast(result?.error || 'Не удалось загрузить историю');
+  try {
+    const result = await socket.timeout(8000).emitWithAck('dialog:history', { room: currentRoom, before: historyCursor });
+    if (request !== navigation) return false;
+    if (!result?.ok) throw new Error(result?.error || 'Не удалось загрузить историю');
     const previousHeight = messages.scrollHeight;
     const previousTop = messages.scrollTop;
     const elements = result.messages.map(createMessageElement).filter(Boolean);
@@ -139,7 +167,63 @@ olderButton.addEventListener('click', () => {
     historyCursor = result.nextCursor;
     olderButton.hidden = !historyCursor;
     messages.scrollTop = previousTop + messages.scrollHeight - previousHeight;
-  });
+    return true;
+  } catch (error) {
+    if (request === navigation) toast(error.message || 'Не удалось загрузить историю');
+    return false;
+  } finally {
+    if (request === navigation) olderButton.disabled = false;
+  }
+}
+
+olderButton.addEventListener('click', loadEarlier);
+
+function quoteExcerpt(text) {
+  return Array.from(text).slice(0, 160).join('');
+}
+
+function setReplyDraft(draft) {
+  replyDraft = draft;
+  $('#reply-preview').hidden = !draft;
+  $('#reply-author').textContent = draft ? `Ответ для @${draft.name}` : '';
+  $('#reply-excerpt').textContent = draft ? quoteExcerpt(draft.text) : '';
+}
+
+$('#cancel-reply').addEventListener('click', () => {
+  setReplyDraft(null);
+  input.focus();
+});
+
+let jumpRequest = 0;
+messages.addEventListener('click', async (event) => {
+  const replyButton = event.target.closest('[data-reply]');
+  if (replyButton && currentPeer && !opening) {
+    const element = replyButton.closest('.message');
+    setReplyDraft({
+      id: replyButton.dataset.reply,
+      name: element.querySelector('.message-head strong').textContent,
+      text: element.querySelector('p').textContent,
+    });
+    input.focus();
+    return;
+  }
+  const quote = event.target.closest('.message-quote');
+  if (!quote || quote.disabled || opening || olderButton.disabled) return;
+  const request = navigation;
+  const jump = ++jumpRequest;
+  const selector = `[data-id="${CSS.escape(quote.dataset.original)}"]`;
+  let original = messages.querySelector(selector);
+  while (!original && historyCursor) {
+    if (!await loadEarlier() || request !== navigation || jump !== jumpRequest || quote.disabled) return;
+    original = messages.querySelector(selector);
+  }
+  if (!original) return toast('Исходное сообщение недоступно');
+  highlightedMessage?.classList.remove('reply-highlight');
+  highlightedMessage = original;
+  original.classList.add('reply-highlight');
+  original.tabIndex = -1;
+  original.focus({ preventScroll: true });
+  original.scrollIntoView({ block: 'center' });
 });
 
 function showPeers(container, names, unreadByPeer = new Map()) {
@@ -243,9 +327,11 @@ $('#message-form').addEventListener('submit', (event) => {
   if (opening || !socket.connected) return toast('Дождитесь подключения к переписке');
   const draft = input.value;
   const destination = currentRoom;
-  socket.timeout(5000).emit('message', { text }, (error, result) => {
-    if (error || !result.ok) return toast(result?.error || 'Отправка не подтверждена');
+  const reply = replyDraft;
+  socket.timeout(8000).emit('message', { text, replyTo: reply?.id }, (error, result) => {
+    if (error || !result?.ok) return toast(result?.error || 'Отправка не подтверждена');
     if (currentRoom !== destination || input.value !== draft) return;
+    if (replyDraft === reply) setReplyDraft(null);
     input.value = '';
     input.style.height = 'auto';
     $('#counter').textContent = '0 / 1200';
@@ -324,6 +410,10 @@ socket.on('message:edited', ({ room, messageId, text, revision }) => {
   const previous = messageChanges.get(messageId);
   if (previous?.deleted || previous?.revision >= revision) return;
   messageChanges.set(messageId, { text, revision });
+  for (const excerpt of messages.querySelectorAll(`.message-quote[data-original="${CSS.escape(messageId)}"] > span`)) {
+    excerpt.textContent = quoteExcerpt(text);
+  }
+  if (replyDraft?.id === messageId) setReplyDraft({ ...replyDraft, text });
   const element = messages.querySelector(`[data-id="${CSS.escape(messageId)}"]`);
   if (!element || Number(element.dataset.revision) >= revision) return;
   element.dataset.revision = revision;
@@ -333,6 +423,12 @@ socket.on('message:edited', ({ room, messageId, text, revision }) => {
 socket.on('message:deleted', ({ room, messageId }) => {
   if (room !== currentRoom) return;
   messageChanges.set(messageId, { deleted: true });
+  for (const quote of messages.querySelectorAll(`.message-quote[data-original="${CSS.escape(messageId)}"]`)) {
+    quote.disabled = true;
+    quote.querySelector('strong').textContent = 'Исходное сообщение удалено';
+    quote.querySelector('span').textContent = '';
+  }
+  if (replyDraft?.id === messageId) setReplyDraft(null);
   messages.querySelector(`[data-id="${CSS.escape(messageId)}"]`)?.remove();
   if (pendingRead === messageId) pendingRead = null;
 });

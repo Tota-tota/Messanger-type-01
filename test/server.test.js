@@ -135,6 +135,13 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     const oldest = await call(receiver, 'dialog:history', { ...cursor, before: older.nextCursor });
     assert.deepEqual(oldest.messages.map(({ id }) => id), sentIds.slice(0, 5));
     assert.equal(oldest.nextCursor, null);
+    assert.equal((await call(outsider, 'message', { text: 'Cross-dialog quote', replyTo: directId })).ok, false);
+    const liveQuote = once(sender, 'message');
+    const quoted = await call(receiver, 'message', { text: 'Reply to an old message', replyTo: directId });
+    assert.equal(quoted.ok, true);
+    const [quoteMessage] = await liveQuote;
+    assert.equal(quoteMessage.quote.id, directId);
+    assert.equal(quoteMessage.quote.name, alice.name);
     const target = { room: opened.room, messageId: directId };
     assert.equal((await call(receiver, 'message:edit', { ...target, text: 'Forbidden edit' })).ok, false);
     assert.equal((await call(receiver, 'message:delete', target)).ok, false);
@@ -144,9 +151,11 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     const disposable = await call(sender, 'message', { text: 'Delete this draft' });
     assert.equal(disposable.ok, true);
     deletedId = disposable.id;
+    assert.equal((await call(receiver, 'message', { text: 'Reply to message that will be deleted', replyTo: deletedId })).ok, true);
     const deleteEvent = once(receiver, 'message:deleted');
     assert.equal((await call(sender, 'message:delete', { ...target, messageId: deletedId })).ok, true);
     assert.deepEqual((await deleteEvent)[0], { room: opened.room, messageId: deletedId });
+    assert.equal((await call(receiver, 'message', { text: 'Reply to deleted message', replyTo: deletedId })).ok, false);
   } finally {
     await first.close();
   }
@@ -154,7 +163,7 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
   const second = await start();
   try {
     const session = await connect(second.url, aliceCookie);
-    assert.equal((await session.timeout(2000).emitWithAck('dialogs:list', {})).dialogs[0].unread, 0);
+    assert.equal((await session.timeout(2000).emitWithAck('dialogs:list', {})).dialogs[0].unread, 2);
     const direct = await session.timeout(2000).emitWithAck('dialog:open', { peer: bob.name });
     const older = await session.timeout(2000).emitWithAck('dialog:history', { room: direct.room, before: direct.nextCursor });
     const oldest = await session.timeout(2000).emitWithAck('dialog:history', { room: direct.room, before: older.nextCursor });
@@ -162,6 +171,8 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     assert.equal(oldest.messages[0].text, 'Edited private message');
     assert.equal(oldest.messages[0].revision, 1);
     assert.ok([...direct.messages, ...older.messages, ...oldest.messages].every(({ id }) => id !== deletedId));
+    assert.equal(direct.messages.find(({ replyTo }) => replyTo === directId).quote.text, 'Edited private message');
+    assert.equal(direct.messages.find(({ replyTo }) => replyTo === deletedId).quote, null);
     assert.ok(BigInt(direct.readThrough) >= BigInt(oldest.messages[0].sequence));
     const history = await session.timeout(2000).emitWithAck('join', { room: 'general' });
     assert.equal(history.messages.find(({ id }) => id === messageId).reactions['👍'], 1);
