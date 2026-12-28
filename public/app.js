@@ -5,6 +5,10 @@ const app = $('#app');
 const messages = $('#messages');
 const input = $('#message-input');
 let currentRoom = 'general';
+let currentPeer = null;
+let navigation = 0;
+let opening = false;
+const visibleMessages = new Set();
 let currentName = '';
 let typingTimer;
 const descriptions = { general: 'Главный канал команды', product: 'Продукт, идеи и планы', random: 'Разговоры не по теме' };
@@ -16,6 +20,8 @@ function safe(value) { const node = document.createElement('span'); node.textCon
 function time(value) { return new Intl.DateTimeFormat('ru', { hour: '2-digit', minute: '2-digit' }).format(value); }
 
 function drawMessage(message) {
+  if (visibleMessages.has(message.id)) return;
+  visibleMessages.add(message.id);
   const element = document.createElement('article');
   element.className = 'message';
   element.dataset.id = message.id;
@@ -28,17 +34,72 @@ function reactionButtons(reactions = {}) {
   return ['👍', '❤️', '🔥'].map((emoji) => `<button class="reaction ${reactions[emoji] ? '' : 'empty'}" data-emoji="${emoji}">${emoji}${reactions[emoji] ? ` ${reactions[emoji]}` : ''}</button>`).join('');
 }
 
-function join(room) {
-  socket.emit('join', { room }, (result) => {
-    if (!result.ok) return toast('Не удалось войти в канал');
+function join(room, peer = null) {
+  const request = ++navigation;
+  opening = true;
+  socket.timeout(8000).emit(peer ? 'dialog:open' : 'join', peer ? { peer } : { room }, (error, result) => {
+    if (request !== navigation) return;
+    opening = false;
+    if (error || !result?.ok) return toast(result?.error || 'Не удалось открыть переписку');
+    if (currentRoom !== result.room) {
+      input.value = '';
+      input.style.height = 'auto';
+      $('#counter').textContent = '0 / 1200';
+    }
     currentRoom = result.room;
+    currentPeer = result.peer;
+    visibleMessages.clear();
     messages.replaceChildren();
     result.messages.forEach(drawMessage);
-    $('#room-title').textContent = currentRoom;
-    $('#room-description').textContent = descriptions[currentRoom];
-    input.placeholder = `Сообщение в #${currentRoom}`;
-    document.querySelectorAll('.room').forEach((button) => button.classList.toggle('active', button.dataset.room === currentRoom));
+    $('#room-title').textContent = currentPeer ? `@${currentPeer}` : currentRoom;
+    $('#room-description').textContent = currentPeer ? 'Личная переписка' : descriptions[currentRoom];
+    $('#typing').textContent = '';
+    input.placeholder = currentPeer ? `Сообщение для @${currentPeer}` : `Сообщение в #${currentRoom}`;
+    document.querySelectorAll('.room').forEach((button) => {
+      button.classList.toggle('active', button.dataset.room === currentRoom || Boolean(currentPeer && button.dataset.peer === currentPeer));
+    });
     $('.sidebar').classList.remove('open');
+  });
+}
+
+function showPeers(container, names) {
+  container.replaceChildren(...names.map((name) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'room';
+    button.dataset.peer = name;
+    button.textContent = `@${name}`;
+    button.classList.toggle('active', name === currentPeer);
+    return button;
+  }));
+}
+
+function refreshDialogs() {
+  socket.timeout(8000).emit('dialogs:list', {}, (error, result) => {
+    if (!error && result?.ok) showPeers($('#dialogs'), result.peers);
+  });
+}
+
+$('#user-search').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const query = $('#user-query').value.trim();
+  const results = $('#search-results');
+  results.textContent = 'Поиск…';
+  socket.timeout(8000).emit('user:search', { query }, (error, result) => {
+    if (query !== $('#user-query').value.trim()) return;
+    if (error || !result?.ok) {
+      results.textContent = 'Поиск недоступен';
+      return;
+    }
+    showPeers(results, result.names);
+    if (!result.names.length) results.textContent = 'Пользователи не найдены';
+  });
+});
+
+for (const container of [$('#search-results'), $('#dialogs')]) {
+  container.addEventListener('click', (event) => {
+    const peer = event.target.closest('[data-peer]')?.dataset.peer;
+    if (peer) join(null, peer);
   });
 }
 
@@ -80,10 +141,12 @@ $('#join-form').addEventListener('submit', async (event) => {
 
 $('#message-form').addEventListener('submit', (event) => {
   event.preventDefault(); const text = input.value.trim(); if (!text) return;
+  if (opening || !socket.connected) return toast('Дождитесь подключения к переписке');
   const draft = input.value;
+  const destination = currentRoom;
   socket.timeout(5000).emit('message', { text }, (error, result) => {
     if (error || !result.ok) return toast(result?.error || 'Отправка не подтверждена');
-    if (input.value !== draft) return;
+    if (currentRoom !== destination || input.value !== draft) return;
     input.value = '';
     input.style.height = 'auto';
     $('#counter').textContent = '0 / 1200';
@@ -109,12 +172,19 @@ $('#logout').addEventListener('click', async () => {
   }
 });
 
-socket.on('message', drawMessage);
+socket.on('message', (message) => {
+  if (message.room === currentRoom) drawMessage(message);
+});
+socket.on('dialogs:changed', refreshDialogs);
 socket.on('presence', ({ online }) => $('#online').textContent = online);
 socket.on('typing', ({ name, active }) => { $('#typing').textContent = active ? `${name} печатает…` : ''; });
 socket.on('reaction', ({ messageId, reactions }) => { const target = messages.querySelector(`[data-id="${CSS.escape(messageId)}"] .reactions`); if (target) target.innerHTML = reactionButtons(reactions); });
 socket.on('disconnect', () => toast('Связь потеряна. Переподключаемся…'));
-socket.on('connect', () => { if (!welcome.classList.contains('hidden')) return; join(currentRoom); });
+socket.on('connect', () => {
+  if (!welcome.classList.contains('hidden')) return;
+  join(currentRoom, currentPeer);
+  refreshDialogs();
+});
 socket.on('connect_error', (error) => {
   if (error.message === 'Требуется вход') {
     app.classList.add('hidden');

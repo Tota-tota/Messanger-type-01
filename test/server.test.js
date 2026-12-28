@@ -52,6 +52,7 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
   const first = await start();
   let aliceCookie;
   let messageId;
+  let directId;
   try {
     assert.equal((await (await fetch(first.url + '/api/health')).json()).status, 'ok');
     assert.deepEqual((await (await fetch(first.url + '/api/rooms')).json()).map(({ id }) => id),
@@ -79,6 +80,30 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     const reaction = once(receiver, 'reaction');
     sender.emit('react', { messageId, emoji: '👍' });
     assert.equal((await reaction)[0].reactions['👍'], 1);
+    const outsiderRegistration = await account(first.url, 'register', { ...alice, name: `other_${suffix}` });
+    const outsider = await connect(first.url, outsiderRegistration.headers.get('set-cookie').split(';')[0]);
+    const call = (socket, event, data = {}) => socket.timeout(2000).emitWithAck(event, data);
+    assert.deepEqual((await call(sender, 'user:search', { query: bob.name.toUpperCase() })).names, [bob.name]);
+    const opened = await call(sender, 'dialog:open', { peer: bob.name });
+    assert.equal(opened.ok, true);
+    assert.equal((await call(outsider, 'join', { room: opened.room })).ok, false);
+    assert.deepEqual((await call(outsider, 'dialog:open', { peer: bob.name })).messages, []);
+    const listed = once(receiver, 'dialogs:changed');
+    const sent = await call(sender, 'message', { text: 'Private restart check' });
+    assert.equal(sent.ok, true);
+    directId = sent.id;
+    await listed;
+    assert.deepEqual((await call(receiver, 'dialogs:list')).peers, [alice.name]);
+    assert.deepEqual((await call(outsider, 'dialogs:list')).peers, []);
+    const receivedHistory = await call(receiver, 'dialog:open', { peer: alice.name });
+    assert.equal(receivedHistory.messages[0].id, directId);
+    let leaked = false;
+    outsider.on('message', () => { leaked = true; });
+    const answer = once(sender, 'message');
+    assert.equal((await call(receiver, 'message', { text: 'Private reply' })).ok, true);
+    assert.equal((await answer)[0].text, 'Private reply');
+    assert.deepEqual((await call(outsider, 'dialog:open', { peer: bob.name })).messages, []);
+    assert.equal(leaked, false);
   } finally {
     await first.close();
   }
@@ -86,6 +111,8 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
   const second = await start();
   try {
     const session = await connect(second.url, aliceCookie);
+    const direct = await session.timeout(2000).emitWithAck('dialog:open', { peer: bob.name });
+    assert.equal(direct.messages[0].id, directId);
     const history = await session.timeout(2000).emitWithAck('join', { room: 'general' });
     assert.equal(history.messages.find(({ id }) => id === messageId).reactions['👍'], 1);
     assert.equal((await account(second.url, 'logout', {}, aliceCookie)).status, 200);

@@ -23,7 +23,10 @@ export function cleanText(value, max = 1200) {
 }
 
 export async function publicRooms(db) {
-  const { rows } = await db.query('SELECT room, count(*)::integer AS count FROM pulse_messages GROUP BY room');
+  const { rows } = await db.query(
+    'SELECT room, count(*)::integer AS count FROM pulse_messages WHERE room = ANY($1::text[]) GROUP BY room',
+    [[...rooms.keys()]],
+  );
   return [...rooms.keys()].map((id) => ({ id, count: 1 + (rows.find((row) => row.room === id)?.count ?? 0) }));
 }
 
@@ -79,22 +82,70 @@ export function createChatServer(db) {
   const sendPresence = () => io.emit('presence', { online: users.size });
 
   io.on('connection', (socket) => {
+    const name = socket.data.account.name;
+    let joinVersion = 0;
     socket.join(`session:${socket.data.sessionKey}`);
+    socket.join(`account:${name}`);
     const expires = setTimeout(() => socket.disconnect(true),
       Math.max(0, socket.data.account.expires_at.getTime() - Date.now()));
     expires.unref();
-    socket.on('join', handle(async (payload, reply) => {
-      const { room: requestedRoom } = payload ?? {};
-      const room = rooms.has(requestedRoom) ? requestedRoom : 'general';
+    async function joinRoom(room, peer, version, reply) {
       const { rows } = await db.query(
         'SELECT body FROM pulse_messages WHERE room = $1 ORDER BY sequence DESC LIMIT $2', [room, MAX_MESSAGES],
       );
+      if (!socket.connected || version !== joinVersion) return reply({ ok: false });
       const previous = users.get(socket.id);
       if (previous) socket.leave(previous.room);
-      users.set(socket.id, { name: socket.data.account.name, room });
+      users.set(socket.id, { name, room, peer });
       socket.join(room);
-      reply({ ok: true, room, messages: [...rooms.get(room), ...rows.reverse().map(({ body }) => body)] });
+      reply({ ok: true, room, peer, messages: [...(rooms.get(room) ?? []), ...rows.reverse().map(({ body }) => body)] });
       sendPresence();
+    }
+
+    socket.on('join', handle(async (payload, reply) => {
+      const room = payload?.room ?? 'general';
+      if (!rooms.has(room)) return reply({ ok: false, error: 'Канал не найден' });
+      await joinRoom(room, null, ++joinVersion, reply);
+    }));
+
+    socket.on('user:search', handle(async (payload, reply) => {
+      const query = cleanText(payload?.query, 24).toLowerCase();
+      if (!/^[a-z0-9_]{2,24}$/.test(query)) return reply({ ok: true, names: [] });
+      const { rows } = await db.query(
+        'SELECT name FROM pulse_accounts WHERE name <> $1 AND starts_with(name, $2) ORDER BY name LIMIT 10',
+        [name, query],
+      );
+      reply({ ok: true, names: rows.map((row) => row.name) });
+    }));
+
+    socket.on('dialogs:list', handle(async (_payload, reply) => {
+      const { rows } = await db.query(`
+        SELECT CASE WHEN d.first_name = $1 THEN d.second_name ELSE d.first_name END AS peer
+        FROM pulse_dialogs d
+        JOIN LATERAL (
+          SELECT sequence FROM pulse_messages WHERE room = d.room ORDER BY sequence DESC LIMIT 1
+        ) latest ON true
+        WHERE d.first_name = $1 OR d.second_name = $1
+        ORDER BY latest.sequence DESC
+      `, [name]);
+      reply({ ok: true, peers: rows.map(({ peer }) => peer) });
+    }));
+
+    socket.on('dialog:open', handle(async (payload, reply) => {
+      const version = ++joinVersion;
+      const peer = cleanText(payload?.peer, 24).toLowerCase();
+      if (peer === name || !/^[a-z0-9_]{3,24}$/.test(peer)) {
+        return reply({ ok: false, error: 'Пользователь не найден' });
+      }
+      const { rowCount } = await db.query('SELECT 1 FROM pulse_accounts WHERE name = $1', [peer]);
+      if (!rowCount) return reply({ ok: false, error: 'Пользователь не найден' });
+      const [first, second] = [name, peer].sort();
+      const room = `dm:${first}:${second}`;
+      await db.query(
+        'INSERT INTO pulse_dialogs (room, first_name, second_name) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+        [room, first, second],
+      );
+      await joinRoom(room, peer, version, reply);
     }));
 
     socket.on('message', handle(async (payload, reply) => {
@@ -109,6 +160,7 @@ export function createChatServer(db) {
       await db.query('INSERT INTO pulse_messages (id, room, body) VALUES ($1, $2, $3)',
         [message.id, message.room, message]);
       io.to(user.room).emit('message', message);
+      if (user.peer) io.to(`account:${name}`).to(`account:${user.peer}`).emit('dialogs:changed');
       reply({ ok: true, id: message.id });
     }));
 

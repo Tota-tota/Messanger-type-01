@@ -1,0 +1,13 @@
+.direct-panel { margin-top: 1rem; min-height: 0; overflow: auto; }
+.direct-panel h3 { margin: 0 0 .55rem; font-size: .85rem; }
+#user-search { display: flex; gap: .35rem; }
+#user-search input, #user-search button {
+  padding: .45rem;
+  border: 1px solid #3d3752;
+  border-radius: .45rem;
+  color: inherit;
+  background: #211d30;
+}
+#user-search input { min-width: 0; flex: 1; }
+#user-search button { cursor: pointer; }
+#search-results, #dialogs { margin-top: .4rem; font-size: .8rem; }

@@ -9,6 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/dialogs.css">
 </head>
 <body>
   <div class="noise"></div>
@@ -39,6 +40,15 @@
         <button class="room" data-room="product"><span>#</span> product</button>
         <button class="room" data-room="random"><span>#</span> random</button>
       </nav>
+      <section class="direct-panel" aria-label="Личные сообщения">
+        <h3>Личные сообщения</h3>
+        <form id="user-search">
+          <input id="user-query" aria-label="Поиск по логину" placeholder="Введите логин" minlength="2" maxlength="24" required>
+          <button type="submit">Найти</button>
+        </form>
+        <div id="search-results" aria-live="polite"></div>
+        <nav id="dialogs" aria-label="Мои диалоги"></nav>
+      </section>
       <div class="profile"><div id="avatar" class="avatar"></div><div><strong id="profile-name"></strong><small><i></i> В сети</small></div><button id="logout" title="Выйти">↗</button></div>
     </aside>
     <section class="chat">

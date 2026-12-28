@@ -18,6 +18,7 @@ A polished, lightweight team messenger built with Node.js, Express and Socket.IO
 - Input validation and safe text rendering
 - Health endpoint and automated integration tests
 - Registration, sign-in and persistent channel history backed by PostgreSQL
+- Search by login and reopen private conversations from the sidebar
 
 ## Quick start
 
