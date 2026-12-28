@@ -11,3 +11,17 @@
 #user-search input { min-width: 0; flex: 1; }
 #user-search button { cursor: pointer; }
 #search-results, #dialogs { margin-top: .4rem; font-size: .8rem; }
+
+#older-messages {
+  align-self: center;
+  margin-top: .5rem;
+  padding: .4rem .65rem;
+  border: 1px solid #3d3752;
+  border-radius: .45rem;
+  color: inherit;
+  background: #211d30;
+  cursor: pointer;
+}
+
+#older-messages:disabled { cursor: wait; }
+.messages { overflow-anchor: none; }

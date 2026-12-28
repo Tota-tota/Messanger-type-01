@@ -104,6 +104,23 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     assert.equal((await answer)[0].text, 'Private reply');
     assert.deepEqual((await call(outsider, 'dialog:open', { peer: bob.name })).messages, []);
     assert.equal(leaked, false);
+    const sentIds = [directId, (await call(receiver, 'dialog:open', { peer: alice.name })).messages[1].id];
+    for (let index = 0; index < 203; index++) {
+      const sentPageMessage = await call(sender, 'message', { text: `History item ${index}` });
+      assert.equal(sentPageMessage.ok, true);
+      sentIds.push(sentPageMessage.id);
+    }
+    const recent = await call(receiver, 'dialog:open', { peer: alice.name });
+    assert.deepEqual(recent.messages.map(({ id }) => id), sentIds.slice(105));
+    const cursor = { room: recent.room, before: recent.nextCursor };
+    assert.equal((await call(outsider, 'dialog:history', cursor)).ok, false);
+    assert.equal((await call(receiver, 'dialog:history', { ...cursor, before: '9999999999999999999' })).ok, false);
+    await call(sender, 'message', { text: 'New message between history requests' });
+    const older = await call(receiver, 'dialog:history', cursor);
+    assert.deepEqual(older.messages.map(({ id }) => id), sentIds.slice(5, 105));
+    const oldest = await call(receiver, 'dialog:history', { ...cursor, before: older.nextCursor });
+    assert.deepEqual(oldest.messages.map(({ id }) => id), sentIds.slice(0, 5));
+    assert.equal(oldest.nextCursor, null);
   } finally {
     await first.close();
   }
@@ -112,7 +129,9 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
   try {
     const session = await connect(second.url, aliceCookie);
     const direct = await session.timeout(2000).emitWithAck('dialog:open', { peer: bob.name });
-    assert.equal(direct.messages[0].id, directId);
+    const older = await session.timeout(2000).emitWithAck('dialog:history', { room: direct.room, before: direct.nextCursor });
+    const oldest = await session.timeout(2000).emitWithAck('dialog:history', { room: direct.room, before: older.nextCursor });
+    assert.equal(oldest.messages[0].id, directId);
     const history = await session.timeout(2000).emitWithAck('join', { room: 'general' });
     assert.equal(history.messages.find(({ id }) => id === messageId).reactions['👍'], 1);
     assert.equal((await account(second.url, 'logout', {}, aliceCookie)).status, 200);

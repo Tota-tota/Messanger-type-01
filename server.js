@@ -8,6 +8,7 @@ import { openStorage } from './storage.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MAX_MESSAGES = 100;
+const MAX_SEQUENCE = 9223372036854775807n;
 const rooms = new Map([
   ['general', seed('general', 'Добро пожаловать в Pulse! Здесь начинается общение команды.')],
   ['random', seed('random', 'Место для идей, мемов и разговоров не по теме.')],
@@ -89,16 +90,31 @@ export function createChatServer(db) {
     const expires = setTimeout(() => socket.disconnect(true),
       Math.max(0, socket.data.account.expires_at.getTime() - Date.now()));
     expires.unref();
-    async function joinRoom(room, peer, version, reply) {
+    async function historyPage(room, before) {
       const { rows } = await db.query(
-        'SELECT body FROM pulse_messages WHERE room = $1 ORDER BY sequence DESC LIMIT $2', [room, MAX_MESSAGES],
+        `SELECT sequence, body FROM pulse_messages
+         WHERE room = $1 AND ($2::bigint IS NULL OR sequence < $2)
+         ORDER BY sequence DESC LIMIT $3`, [room, before, MAX_MESSAGES + 1],
       );
+      const page = rows.slice(0, MAX_MESSAGES).reverse();
+      return {
+        messages: page.map(({ body }) => body),
+        nextCursor: rows.length > MAX_MESSAGES ? page[0].sequence : null,
+      };
+    }
+
+    async function joinRoom(room, peer, version, reply) {
+      const page = await historyPage(room, null);
       if (!socket.connected || version !== joinVersion) return reply({ ok: false });
       const previous = users.get(socket.id);
       if (previous) socket.leave(previous.room);
       users.set(socket.id, { name, room, peer });
       socket.join(room);
-      reply({ ok: true, room, peer, messages: [...(rooms.get(room) ?? []), ...rows.reverse().map(({ body }) => body)] });
+      reply({
+        ok: true, room, peer,
+        messages: [...(rooms.get(room) ?? []), ...page.messages],
+        nextCursor: peer ? page.nextCursor : null,
+      });
       sendPresence();
     }
 
@@ -146,6 +162,20 @@ export function createChatServer(db) {
         [room, first, second],
       );
       await joinRoom(room, peer, version, reply);
+    }));
+
+    socket.on('dialog:history', handle(async (payload, reply) => {
+      const dialog = users.get(socket.id);
+      const { room, before } = payload ?? {};
+      if (!dialog?.peer || room !== dialog.room) {
+        return reply({ ok: false, error: 'Откройте нужный диалог' });
+      }
+      if (typeof before !== 'string' || !/^[1-9][0-9]{0,18}$/.test(before) || BigInt(before) > MAX_SEQUENCE) {
+        return reply({ ok: false, error: 'Некорректная позиция в истории' });
+      }
+      const page = await historyPage(dialog.room, before);
+      if (dialog !== users.get(socket.id)) return reply({ ok: false });
+      reply({ ok: true, ...page });
     }));
 
     socket.on('message', handle(async (payload, reply) => {

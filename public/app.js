@@ -9,6 +9,8 @@ let currentPeer = null;
 let navigation = 0;
 let opening = false;
 const visibleMessages = new Set();
+const olderButton = $('#older-messages');
+let historyCursor = null;
 let currentName = '';
 let typingTimer;
 const descriptions = { general: 'Главный канал команды', product: 'Продукт, идеи и планы', random: 'Разговоры не по теме' };
@@ -19,15 +21,22 @@ function initials(name) { return name.split(/\s+/).slice(0, 2).map((part) => par
 function safe(value) { const node = document.createElement('span'); node.textContent = value; return node.innerHTML; }
 function time(value) { return new Intl.DateTimeFormat('ru', { hour: '2-digit', minute: '2-digit' }).format(value); }
 
-function drawMessage(message) {
+function createMessageElement(message) {
   if (visibleMessages.has(message.id)) return;
   visibleMessages.add(message.id);
   const element = document.createElement('article');
   element.className = 'message';
   element.dataset.id = message.id;
   element.innerHTML = `<div class="message-avatar" style="background:${safe(message.color)}">${safe(initials(message.name))}</div><div><div class="message-head"><strong>${safe(message.name)}</strong><time>${time(message.time)}</time></div><p>${safe(message.text)}</p><div class="reactions">${reactionButtons(message.reactions)}</div></div>`;
+  return element;
+}
+
+function drawMessage(message) {
+  const element = createMessageElement(message);
+  if (!element) return;
+  const atBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 32;
   messages.append(element);
-  messages.scrollTop = messages.scrollHeight;
+  if (atBottom) messages.scrollTop = messages.scrollHeight;
 }
 
 function reactionButtons(reactions = {}) {
@@ -37,9 +46,11 @@ function reactionButtons(reactions = {}) {
 function join(room, peer = null) {
   const request = ++navigation;
   opening = true;
+  olderButton.disabled = true;
   socket.timeout(8000).emit(peer ? 'dialog:open' : 'join', peer ? { peer } : { room }, (error, result) => {
     if (request !== navigation) return;
     opening = false;
+    olderButton.disabled = false;
     if (error || !result?.ok) return toast(result?.error || 'Не удалось открыть переписку');
     if (currentRoom !== result.room) {
       input.value = '';
@@ -48,9 +59,12 @@ function join(room, peer = null) {
     }
     currentRoom = result.room;
     currentPeer = result.peer;
+    historyCursor = result.nextCursor;
+    olderButton.hidden = !historyCursor;
     visibleMessages.clear();
     messages.replaceChildren();
     result.messages.forEach(drawMessage);
+    messages.scrollTop = messages.scrollHeight;
     $('#room-title').textContent = currentPeer ? `@${currentPeer}` : currentRoom;
     $('#room-description').textContent = currentPeer ? 'Личная переписка' : descriptions[currentRoom];
     $('#typing').textContent = '';
@@ -61,6 +75,25 @@ function join(room, peer = null) {
     $('.sidebar').classList.remove('open');
   });
 }
+
+olderButton.addEventListener('click', () => {
+  if (!historyCursor || opening || !socket.connected) return;
+  const request = navigation;
+  const before = historyCursor;
+  olderButton.disabled = true;
+  socket.timeout(8000).emit('dialog:history', { room: currentRoom, before }, (error, result) => {
+    if (request !== navigation) return;
+    olderButton.disabled = false;
+    if (error || !result?.ok) return toast(result?.error || 'Не удалось загрузить историю');
+    const previousHeight = messages.scrollHeight;
+    const previousTop = messages.scrollTop;
+    const elements = result.messages.map(createMessageElement).filter(Boolean);
+    messages.prepend(...elements);
+    historyCursor = result.nextCursor;
+    olderButton.hidden = !historyCursor;
+    messages.scrollTop = previousTop + messages.scrollHeight - previousHeight;
+  });
+});
 
 function showPeers(container, names) {
   container.replaceChildren(...names.map((name) => {
