@@ -95,13 +95,21 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     await listed;
     assert.deepEqual((await call(receiver, 'dialogs:list')).peers, [alice.name]);
     assert.deepEqual((await call(outsider, 'dialogs:list')).peers, []);
+    assert.deepEqual((await call(receiver, 'dialogs:list')).dialogs, [{ peer: alice.name, unread: 1 }]);
+    assert.deepEqual((await call(sender, 'dialogs:list')).dialogs, [{ peer: bob.name, unread: 0 }]);
     const receivedHistory = await call(receiver, 'dialog:open', { peer: alice.name });
     assert.equal(receivedHistory.messages[0].id, directId);
+    assert.equal((await call(receiver, 'dialogs:list')).dialogs[0].unread, 0);
     let leaked = false;
     outsider.on('message', () => { leaked = true; });
     const answer = once(sender, 'message');
     assert.equal((await call(receiver, 'message', { text: 'Private reply' })).ok, true);
-    assert.equal((await answer)[0].text, 'Private reply');
+    const [replyMessage] = await answer;
+    assert.equal(replyMessage.text, 'Private reply');
+    assert.equal((await call(sender, 'dialogs:list')).dialogs[0].unread, 1);
+    assert.equal((await call(outsider, 'dialog:read', { room: opened.room, messageId: replyMessage.id })).ok, false);
+    assert.equal((await call(sender, 'dialog:read', { room: opened.room, messageId: replyMessage.id })).ok, true);
+    assert.equal((await call(sender, 'dialogs:list')).dialogs[0].unread, 0);
     assert.deepEqual((await call(outsider, 'dialog:open', { peer: bob.name })).messages, []);
     assert.equal(leaked, false);
     const sentIds = [directId, (await call(receiver, 'dialog:open', { peer: alice.name })).messages[1].id];
@@ -128,6 +136,7 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
   const second = await start();
   try {
     const session = await connect(second.url, aliceCookie);
+    assert.equal((await session.timeout(2000).emitWithAck('dialogs:list', {})).dialogs[0].unread, 0);
     const direct = await session.timeout(2000).emitWithAck('dialog:open', { peer: bob.name });
     const older = await session.timeout(2000).emitWithAck('dialog:history', { room: direct.room, before: direct.nextCursor });
     const oldest = await session.timeout(2000).emitWithAck('dialog:history', { room: direct.room, before: older.nextCursor });

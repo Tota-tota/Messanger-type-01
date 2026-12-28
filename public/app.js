@@ -11,6 +11,8 @@ let opening = false;
 const visibleMessages = new Set();
 const olderButton = $('#older-messages');
 let historyCursor = null;
+let dialogsRequest = 0;
+let pendingRead = null;
 let currentName = '';
 let typingTimer;
 const descriptions = { general: 'Главный канал команды', product: 'Продукт, идеи и планы', random: 'Разговоры не по теме' };
@@ -59,6 +61,7 @@ function join(room, peer = null) {
     }
     currentRoom = result.room;
     currentPeer = result.peer;
+    pendingRead = null;
     historyCursor = result.nextCursor;
     olderButton.hidden = !historyCursor;
     visibleMessages.clear();
@@ -73,6 +76,7 @@ function join(room, peer = null) {
       button.classList.toggle('active', button.dataset.room === currentRoom || Boolean(currentPeer && button.dataset.peer === currentPeer));
     });
     $('.sidebar').classList.remove('open');
+    if (currentPeer) refreshDialogs();
   });
 }
 
@@ -95,23 +99,42 @@ olderButton.addEventListener('click', () => {
   });
 });
 
-function showPeers(container, names) {
+function showPeers(container, names, unreadByPeer = new Map()) {
   container.replaceChildren(...names.map((name) => {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'room';
     button.dataset.peer = name;
     button.textContent = `@${name}`;
+    const unread = unreadByPeer.get(name);
+    if (unread > 0) {
+      const badge = document.createElement('span');
+      badge.className = 'unread-badge';
+      badge.textContent = unread;
+      button.append(badge);
+      button.setAttribute('aria-label', `@${name}, непрочитанных: ${unread}`);
+    }
     button.classList.toggle('active', name === currentPeer);
     return button;
   }));
 }
 
 function refreshDialogs() {
+  const request = ++dialogsRequest;
   socket.timeout(8000).emit('dialogs:list', {}, (error, result) => {
-    if (!error && result?.ok) showPeers($('#dialogs'), result.peers);
+    if (!error && result?.ok && request === dialogsRequest) {
+      showPeers($('#dialogs'), result.peers, new Map(result.dialogs.map(({ peer, unread }) => [peer, unread])));
+    }
   });
 }
+
+function markVisibleMessagesRead() {
+  if (!pendingRead || opening || document.hidden || !socket.connected) return;
+  socket.emit('dialog:read', { room: currentRoom, messageId: pendingRead });
+  pendingRead = null;
+}
+
+document.addEventListener('visibilitychange', markVisibleMessagesRead);
 
 $('#user-search').addEventListener('submit', (event) => {
   event.preventDefault();
@@ -206,7 +229,12 @@ $('#logout').addEventListener('click', async () => {
 });
 
 socket.on('message', (message) => {
-  if (message.room === currentRoom) drawMessage(message);
+  if (message.room !== currentRoom) return;
+  drawMessage(message);
+  if (currentPeer && message.name !== currentName) {
+    pendingRead = message.id;
+    markVisibleMessagesRead();
+  }
 });
 socket.on('dialogs:changed', refreshDialogs);
 socket.on('presence', ({ online }) => $('#online').textContent = online);

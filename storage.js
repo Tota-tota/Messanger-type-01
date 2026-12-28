@@ -26,6 +26,9 @@ export async function openStorage(connectionString) {
       );
       CREATE INDEX IF NOT EXISTS pulse_dialogs_first ON pulse_dialogs(first_name);
       CREATE INDEX IF NOT EXISTS pulse_dialogs_second ON pulse_dialogs(second_name);
+      ALTER TABLE pulse_dialogs
+        ADD COLUMN IF NOT EXISTS first_read bigint NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS second_read bigint NOT NULL DEFAULT 0;
     `);
   } catch (error) {
     await pool.end();

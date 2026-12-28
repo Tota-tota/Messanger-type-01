@@ -90,6 +90,19 @@ export function createChatServer(db) {
     const expires = setTimeout(() => socket.disconnect(true),
       Math.max(0, socket.data.account.expires_at.getTime() - Date.now()));
     expires.unref();
+    async function markRead(room, through) {
+      const { rowCount } = await db.query(`
+        UPDATE pulse_dialogs d
+        SET first_read = CASE WHEN d.first_name = $2 THEN m.sequence ELSE d.first_read END,
+            second_read = CASE WHEN d.second_name = $2 THEN m.sequence ELSE d.second_read END
+        FROM pulse_messages m
+        WHERE d.room = $1 AND m.room = d.room AND m.id = $3
+          AND ((d.first_name = $2 AND d.first_read < m.sequence)
+            OR (d.second_name = $2 AND d.second_read < m.sequence))
+      `, [room, name, through]);
+      if (rowCount) io.to(`account:${name}`).emit('dialogs:changed');
+    }
+
     async function historyPage(room, before) {
       const { rows } = await db.query(
         `SELECT sequence, body FROM pulse_messages
@@ -105,6 +118,9 @@ export function createChatServer(db) {
 
     async function joinRoom(room, peer, version, reply) {
       const page = await historyPage(room, null);
+      if (!socket.connected || version !== joinVersion) return reply({ ok: false });
+      const latest = page.messages.at(-1);
+      if (peer && latest) await markRead(room, latest.id);
       if (!socket.connected || version !== joinVersion) return reply({ ok: false });
       const previous = users.get(socket.id);
       if (previous) socket.leave(previous.room);
@@ -136,7 +152,13 @@ export function createChatServer(db) {
 
     socket.on('dialogs:list', handle(async (_payload, reply) => {
       const { rows } = await db.query(`
-        SELECT CASE WHEN d.first_name = $1 THEN d.second_name ELSE d.first_name END AS peer
+        SELECT CASE WHEN d.first_name = $1 THEN d.second_name ELSE d.first_name END AS peer,
+          (
+            SELECT count(*)::integer FROM pulse_messages m
+            WHERE m.room = d.room AND m.sequence >
+              CASE WHEN d.first_name = $1 THEN d.first_read ELSE d.second_read END
+              AND m.body->>'name' <> $1
+          ) AS unread
         FROM pulse_dialogs d
         JOIN LATERAL (
           SELECT sequence FROM pulse_messages WHERE room = d.room ORDER BY sequence DESC LIMIT 1
@@ -144,7 +166,7 @@ export function createChatServer(db) {
         WHERE d.first_name = $1 OR d.second_name = $1
         ORDER BY latest.sequence DESC
       `, [name]);
-      reply({ ok: true, peers: rows.map(({ peer }) => peer) });
+      reply({ ok: true, peers: rows.map(({ peer }) => peer), dialogs: rows });
     }));
 
     socket.on('dialog:open', handle(async (payload, reply) => {
@@ -176,6 +198,17 @@ export function createChatServer(db) {
       const page = await historyPage(dialog.room, before);
       if (dialog !== users.get(socket.id)) return reply({ ok: false });
       reply({ ok: true, ...page });
+    }));
+
+    socket.on('dialog:read', handle(async (payload, reply) => {
+      const dialog = users.get(socket.id);
+      const { room, messageId } = payload ?? {};
+      if (!dialog?.peer || room !== dialog.room || typeof messageId !== 'string'
+          || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(messageId)) {
+        return reply({ ok: false });
+      }
+      await markRead(room, messageId);
+      reply({ ok: true });
     }));
 
     socket.on('message', handle(async (payload, reply) => {

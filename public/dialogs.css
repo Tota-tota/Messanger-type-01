@@ -11,6 +11,15 @@
 #user-search input { min-width: 0; flex: 1; }
 #user-search button { cursor: pointer; }
 #search-results, #dialogs { margin-top: .4rem; font-size: .8rem; }
+#dialogs .unread-badge {
+  float: right;
+  margin: 0 0 0 .5rem;
+  padding: 0 .4rem;
+  border-radius: 1rem;
+  background: #6c4ede;
+  color: white;
+  font-weight: 700;
+}
 
 #older-messages {
   align-self: center;
