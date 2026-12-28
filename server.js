@@ -9,6 +9,7 @@ import { openStorage } from './storage.js';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MAX_MESSAGES = 100;
 const MAX_SEQUENCE = 9223372036854775807n;
+const messageIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const rooms = new Map([
   ['general', seed('general', 'Добро пожаловать в Pulse! Здесь начинается общение команды.')],
   ['random', seed('random', 'Место для идей, мемов и разговоров не по теме.')],
@@ -238,6 +239,46 @@ export function createChatServer(db) {
       io.to(user.room).emit('message', user.peer ? { ...message, sequence: rows[0].sequence } : message);
       if (user.peer) io.to(`account:${name}`).to(`account:${user.peer}`).emit('dialogs:changed');
       reply({ ok: true, id: message.id });
+    }));
+
+    function ownMessageAction(action) {
+      return handle(async (payload, reply) => {
+        const dialog = users.get(socket.id);
+        const { room, messageId, text } = payload ?? {};
+        if (!dialog?.peer || room !== dialog.room || typeof messageId !== 'string'
+            || !messageIdPattern.test(messageId)) {
+          return reply({ ok: false, error: 'Сообщение недоступно' });
+        }
+        const changed = await action({ room, messageId, peer: dialog.peer, text: cleanText(text) });
+        if (!changed) return reply({ ok: false, error: 'Сообщение недоступно или текст пуст' });
+        reply({ ok: true });
+      });
+    }
+
+    socket.on('message:edit', ownMessageAction(async ({ room, messageId, text }) => {
+      if (!text) return false;
+      const { rows } = await db.query(`
+        UPDATE pulse_messages
+        SET body = body || jsonb_build_object('text', $4::text,
+          'revision', COALESCE((body->>'revision')::integer, 0) + 1)
+        WHERE room = $1 AND id = $2 AND body->>'name' = $3
+        RETURNING body->>'text' AS text, (body->>'revision')::integer AS revision
+      `, [room, messageId, name, text]);
+      if (!rows.length) return false;
+      io.to(room).emit('message:edited', { room, messageId, ...rows[0] });
+      return true;
+    }));
+
+    socket.on('message:delete', ownMessageAction(async ({ room, messageId, peer }) => {
+      const { rows } = await db.query(`
+        DELETE FROM pulse_messages
+        WHERE room = $1 AND id = $2 AND body->>'name' = $3
+        RETURNING room
+      `, [room, messageId, name]);
+      if (!rows.length) return false;
+      io.to(room).emit('message:deleted', { room, messageId });
+      io.to(`account:${name}`).to(`account:${peer}`).emit('dialogs:changed');
+      return true;
     }));
 
     socket.on('typing', (active) => {

@@ -53,6 +53,7 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
   let aliceCookie;
   let messageId;
   let directId;
+  let deletedId;
   try {
     assert.equal((await (await fetch(first.url + '/api/health')).json()).status, 'ok');
     assert.deepEqual((await (await fetch(first.url + '/api/rooms')).json()).map(({ id }) => id),
@@ -134,6 +135,18 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     const oldest = await call(receiver, 'dialog:history', { ...cursor, before: older.nextCursor });
     assert.deepEqual(oldest.messages.map(({ id }) => id), sentIds.slice(0, 5));
     assert.equal(oldest.nextCursor, null);
+    const target = { room: opened.room, messageId: directId };
+    assert.equal((await call(receiver, 'message:edit', { ...target, text: 'Forbidden edit' })).ok, false);
+    assert.equal((await call(receiver, 'message:delete', target)).ok, false);
+    const editEvent = once(receiver, 'message:edited');
+    assert.equal((await call(sender, 'message:edit', { ...target, text: 'Edited private message' })).ok, true);
+    assert.deepEqual((await editEvent)[0], { ...target, text: 'Edited private message', revision: 1 });
+    const disposable = await call(sender, 'message', { text: 'Delete this draft' });
+    assert.equal(disposable.ok, true);
+    deletedId = disposable.id;
+    const deleteEvent = once(receiver, 'message:deleted');
+    assert.equal((await call(sender, 'message:delete', { ...target, messageId: deletedId })).ok, true);
+    assert.deepEqual((await deleteEvent)[0], { room: opened.room, messageId: deletedId });
   } finally {
     await first.close();
   }
@@ -146,6 +159,9 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     const older = await session.timeout(2000).emitWithAck('dialog:history', { room: direct.room, before: direct.nextCursor });
     const oldest = await session.timeout(2000).emitWithAck('dialog:history', { room: direct.room, before: older.nextCursor });
     assert.equal(oldest.messages[0].id, directId);
+    assert.equal(oldest.messages[0].text, 'Edited private message');
+    assert.equal(oldest.messages[0].revision, 1);
+    assert.ok([...direct.messages, ...older.messages, ...oldest.messages].every(({ id }) => id !== deletedId));
     assert.ok(BigInt(direct.readThrough) >= BigInt(oldest.messages[0].sequence));
     const history = await session.timeout(2000).emitWithAck('join', { room: 'general' });
     assert.equal(history.messages.find(({ id }) => id === messageId).reactions['👍'], 1);

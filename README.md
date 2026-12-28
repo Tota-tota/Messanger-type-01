@@ -22,6 +22,7 @@ A polished, lightweight team messenger built with Node.js, Express and Socket.IO
 - Load earlier private messages in batches of 100
 - Per-dialog unread counters that reset when opening a conversation
 - Read receipts on outgoing private messages
+- Edit or delete your own private messages with live updates for both participants
 
 ## Quick start
 

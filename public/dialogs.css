@@ -24,6 +24,27 @@
   color: #b9aaff;
   font-size: .68rem;
 }
+.message-tools { display: flex; gap: .4rem; margin-top: .35rem; }
+.message-tools button, .management-actions button {
+  cursor: pointer;
+  border: 1px solid #3d3752;
+  border-radius: .4rem;
+  padding: .3rem .5rem;
+  background: #211d30;
+  color: inherit;
+}
+.message-tools button { font-size: .72rem; }
+.edited-label { color: #b9aaff; font-size: .68rem; }
+#message-management {
+  width: min(28rem, calc(100% - 2rem));
+  border: 1px solid #3d3752;
+  border-radius: .75rem;
+  background: #211d30;
+  color: white;
+}
+#message-management::backdrop { background: #100c19b3; }
+#edit-message-text { display: block; width: 100%; margin-top: .4rem; resize: vertical; }
+.management-actions { display: flex; justify-content: flex-end; gap: .5rem; }
 
 #older-messages {
   align-self: center;

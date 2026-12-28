@@ -9,6 +9,9 @@ let currentPeer = null;
 let navigation = 0;
 let opening = false;
 const visibleMessages = new Set();
+const messageChanges = new Map();
+const messageManagement = $('#message-management');
+let managementTarget = null;
 const olderButton = $('#older-messages');
 let historyCursor = null;
 let dialogsRequest = 0;
@@ -26,10 +29,14 @@ function time(value) { return new Intl.DateTimeFormat('ru', { hour: '2-digit', m
 
 function createMessageElement(message) {
   if (visibleMessages.has(message.id)) return;
+  const change = messageChanges.get(message.id);
+  if (change?.deleted) return;
+  if (change?.revision > (message.revision ?? 0)) message = { ...message, ...change };
   visibleMessages.add(message.id);
   const element = document.createElement('article');
   element.className = 'message';
   element.dataset.id = message.id;
+  element.dataset.revision = message.revision ?? 0;
   element.innerHTML = `<div class="message-avatar" style="background:${safe(message.color)}">${safe(initials(message.name))}</div><div><div class="message-head"><strong>${safe(message.name)}</strong><time>${time(message.time)}</time></div><p>${safe(message.text)}</p><div class="reactions">${reactionButtons(message.reactions)}</div></div>`;
   if (currentPeer && message.name === currentName && message.sequence) {
     const receipt = document.createElement('small');
@@ -38,8 +45,27 @@ function createMessageElement(message) {
     receipt.textContent = 'Прочитано';
     receipt.hidden = BigInt(message.sequence) > (readReceipts.get(currentRoom) ?? 0n);
     element.querySelector('.message-head').append(receipt);
+    const tools = document.createElement('div');
+    tools.className = 'message-tools';
+    for (const [action, label] of [['edit', 'Редактировать'], ['delete', 'Удалить']]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.messageAction = action;
+      button.textContent = label;
+      tools.append(button);
+    }
+    element.lastElementChild.append(tools);
   }
+  if (message.revision) showEditedLabel(element);
   return element;
+}
+
+function showEditedLabel(element) {
+  if (element.querySelector('.edited-label')) return;
+  const label = document.createElement('small');
+  label.className = 'edited-label';
+  label.textContent = 'Изменено';
+  element.querySelector('.message-head').append(label);
 }
 
 function drawMessage(message) {
@@ -64,6 +90,8 @@ function join(room, peer = null) {
     olderButton.disabled = false;
     if (error || !result?.ok) return toast(result?.error || 'Не удалось открыть переписку');
     if (currentRoom !== result.room) {
+      messageChanges.clear();
+      if (messageManagement.open) messageManagement.close();
       input.value = '';
       input.style.height = 'auto';
       $('#counter').textContent = '0 / 1200';
@@ -233,6 +261,45 @@ input.addEventListener('input', () => {
 
 $('#rooms').addEventListener('click', (event) => { const button = event.target.closest('.room'); if (button) join(button.dataset.room); });
 messages.addEventListener('click', (event) => { const button = event.target.closest('.reaction'); if (button) socket.emit('react', { messageId: button.closest('.message').dataset.id, emoji: button.dataset.emoji }); });
+messages.addEventListener('click', (event) => {
+  const button = event.target.closest('[data-message-action]');
+  if (!button || !currentPeer || opening) return;
+  const element = button.closest('.message');
+  const action = button.dataset.messageAction;
+  const editing = action === 'edit';
+  managementTarget = { action, room: currentRoom, messageId: element.dataset.id };
+  $('#management-title').textContent = editing ? 'Редактировать сообщение' : 'Удалить сообщение?';
+  $('#edit-message-field').hidden = !editing;
+  $('#delete-message-description').hidden = editing;
+  $('#edit-message-text').value = editing ? element.querySelector('p').textContent : '';
+  $('#management-confirm').textContent = editing ? 'Сохранить' : 'Удалить';
+  $('#management-confirm').disabled = false;
+  $('#management-error').textContent = '';
+  messageManagement.showModal();
+  if (editing) $('#edit-message-text').focus();
+});
+
+$('#management-cancel').addEventListener('click', () => messageManagement.close());
+$('#message-management-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const target = managementTarget;
+  if (!target || opening || target.room !== currentRoom || !socket.connected) return;
+  const text = $('#edit-message-text').value.trim();
+  if (target.action === 'edit' && !text) {
+    $('#management-error').textContent = 'Введите текст сообщения';
+    return;
+  }
+  $('#management-confirm').disabled = true;
+  socket.timeout(8000).emit(`message:${target.action}`, { ...target, text }, (error, result) => {
+    if (managementTarget !== target) return;
+    $('#management-confirm').disabled = false;
+    if (error || !result?.ok) {
+      $('#management-error').textContent = result?.error || 'Изменение не подтверждено';
+      return;
+    }
+    messageManagement.close();
+  });
+});
 $('#menu').addEventListener('click', () => $('.sidebar').classList.toggle('open'));
 $('#logout').addEventListener('click', async () => {
   try {
@@ -252,6 +319,23 @@ socket.on('message', (message) => {
   }
 });
 socket.on('dialogs:changed', refreshDialogs);
+socket.on('message:edited', ({ room, messageId, text, revision }) => {
+  if (room !== currentRoom) return;
+  const previous = messageChanges.get(messageId);
+  if (previous?.deleted || previous?.revision >= revision) return;
+  messageChanges.set(messageId, { text, revision });
+  const element = messages.querySelector(`[data-id="${CSS.escape(messageId)}"]`);
+  if (!element || Number(element.dataset.revision) >= revision) return;
+  element.dataset.revision = revision;
+  element.querySelector('p').textContent = text;
+  showEditedLabel(element);
+});
+socket.on('message:deleted', ({ room, messageId }) => {
+  if (room !== currentRoom) return;
+  messageChanges.set(messageId, { deleted: true });
+  messages.querySelector(`[data-id="${CSS.escape(messageId)}"]`)?.remove();
+  if (pendingRead === messageId) pendingRead = null;
+});
 socket.on('dialog:receipt', ({ room, through }) => {
   saveReceipt(room, through);
   if (room !== currentRoom) return;

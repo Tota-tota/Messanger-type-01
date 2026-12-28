@@ -59,6 +59,20 @@
       <form id="message-form" class="composer"><button type="button" class="add">＋</button><textarea id="message-input" rows="1" maxlength="1200" placeholder="Сообщение в #general"></textarea><span id="counter">0 / 1200</span><button class="send" aria-label="Отправить">↑</button></form>
     </section>
   </main>
+  <dialog id="message-management">
+    <form id="message-management-form">
+      <h3 id="management-title"></h3>
+      <label id="edit-message-field">Текст сообщения
+        <textarea id="edit-message-text" maxlength="1200" rows="4"></textarea>
+      </label>
+      <p id="delete-message-description" hidden>Сообщение исчезнет у обоих участников.</p>
+      <p id="management-error" role="status"></p>
+      <div class="management-actions">
+        <button id="management-cancel" type="button">Отмена</button>
+        <button id="management-confirm" type="submit"></button>
+      </div>
+    </form>
+  </dialog>
   <div id="toast" class="toast"></div>
   <script src="/socket.io/socket.io.js"></script>
   <script type="module" src="/app.js"></script>
