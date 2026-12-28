@@ -2,6 +2,8 @@
 
 A polished, lightweight team messenger built with Node.js, Express and Socket.IO. Open it in two browser tabs and messages appear instantly.
 
+**[Try Pulse online](https://pulse-chat-tota.onrender.com)** — open the demo in two tabs and join the same channel to exchange messages. The free Render instance may take a moment to wake up after inactivity.
+
 ![Node.js](https://img.shields.io/badge/Node.js-20+-43853d?logo=node.js&logoColor=white)
 ![Socket.IO](https://img.shields.io/badge/Socket.IO-4.x-010101?logo=socket.io)
 ![License](https://img.shields.io/badge/license-MIT-8067ff)
