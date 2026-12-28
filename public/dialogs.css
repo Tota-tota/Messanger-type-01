@@ -24,4 +24,6 @@
 }
 
 #older-messages:disabled { cursor: wait; }
+.app { grid-template-rows: minmax(0, 1fr); }
+.chat, .messages { min-height: 0; }
 .messages { overflow-anchor: none; }
