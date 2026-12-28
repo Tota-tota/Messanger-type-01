@@ -45,7 +45,11 @@ Set `TEST_DATABASE_URL` to a separate test database before running `npm test`. T
 
 PostgreSQL keeps messages, reactions, accounts and sessions across app restarts. Each channel initially shows its latest 100 messages. Channels are shared by all registered users.
 
+Run `npm run test:browser` for Chromium verification after `npx playwright install chromium`.
+In account settings, generate a one-time recovery code and store it privately. The login screen accepts that code if a password is forgotten.
+
 For Render, add `DATABASE_URL` to the web service environment. Use a dedicated PostgreSQL database and a TLS connection string for remote hosting.
+See [operations](docs/operations.md) for free hosting, versioned migrations, backups, recovery checks and rollback.
 
 ## Architecture
 

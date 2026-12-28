@@ -1,0 +1,21 @@
+name: Public health check
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 */6 * * *'
+
+permissions: {}
+
+jobs:
+  health:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check Render and PostgreSQL
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --max-time 100 --retry 1 --retry-max-time 160 \
+            https://pulse-chat-tota.onrender.com/api/health |
+            jq -e '.status == "ok"'

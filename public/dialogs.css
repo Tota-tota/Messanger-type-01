@@ -35,14 +35,27 @@
 }
 .message-tools button { font-size: .72rem; }
 .edited-label { color: #b9aaff; font-size: .68rem; }
-#message-management {
+#message-management, #account-dialog {
   width: min(28rem, calc(100% - 2rem));
   border: 1px solid #3d3752;
   border-radius: .75rem;
   background: #211d30;
   color: white;
 }
-#message-management::backdrop { background: #100c19b3; }
+#message-management::backdrop, #account-dialog::backdrop { background: #100c19b3; }
+#account-dialog label { display: block; margin: .6rem 0; }
+#account-dialog label[hidden] { display: none; }
+#account-dialog input { display: block; width: 100%; padding: .35rem; margin-top: .3rem; }
+#account-dialog .management-actions { flex-wrap: wrap; }
+.secondary-button {
+  border: 1px solid #3d3752;
+  border-radius: .45rem;
+  padding: .4rem .65rem;
+  color: inherit;
+  background: #211d30;
+  cursor: pointer;
+}
+#latest-messages { align-self: center; margin-top: .4rem; }
 #edit-message-text { display: block; width: 100%; margin-top: .4rem; resize: vertical; }
 .management-actions { display: flex; justify-content: flex-end; gap: .5rem; }
 

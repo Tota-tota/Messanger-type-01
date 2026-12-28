@@ -1,10 +1,34 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
+import { fixedWindow } from './limits.js';
+import { transaction } from './storage.js';
 
 const deriveKey = promisify(scrypt);
 const cookieName = 'pulse_session';
 const sessionAge = 7 * 24 * 60 * 60 * 1000;
+const modernScrypt = { N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024 };
 const digest = (value) => createHash('sha256').update(value).digest('hex');
+const validName = (name) => /^[a-z0-9_]{3,24}$/.test(name);
+const validPassword = (value, min = 12) => typeof value === 'string' && value.length >= min && value.length <= 128;
+const canonicalName = (value) => typeof value === 'string' ? value.trim().toLowerCase() : '';
+
+function equalHex(a, b) {
+  if (!/^[0-9a-f]+$/.test(a) || !/^[0-9a-f]+$/.test(b) || a.length !== b.length) return false;
+  return timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+}
+
+async function hashPassword(password) {
+  const salt = randomBytes(16).toString('hex');
+  const hash = await deriveKey(password, salt, 64, modernScrypt);
+  return `scrypt-v1:${salt}:${hash.toString('hex')}`;
+}
+
+async function checkPassword(password, stored) {
+  const versioned = !stored || stored.startsWith('scrypt-v1:');
+  const [salt, hash] = stored?.replace(/^scrypt-v1:/, '').split(':') ?? ['0'.repeat(32), '0'.repeat(128)];
+  const candidate = await deriveKey(password, salt, 64, versioned ? modernScrypt : {});
+  return Boolean(stored && equalHex(candidate.toString('hex'), hash));
+}
 
 export function sessionKey(headers) {
   const token = headers.cookie?.match(/(?:^|;\s*)pulse_session=([a-f0-9]{64})(?:;|$)/)?.[1];
@@ -19,67 +43,106 @@ export async function sessionAccount(db, key) {
   return rows[0];
 }
 
-export function mountAuth(app, db, disconnectSession) {
+export function mountAuth(app, db, disconnectSession, allowedOrigin) {
   const cookie = { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production' };
-  const attempts = new Map();
-  const limit = (req, res, next) => {
-    const now = Date.now();
-    for (const [ip, entry] of attempts) if (entry.until <= now) attempts.delete(ip);
-    const entry = attempts.get(req.ip) ?? { count: 0, until: now + 60000 };
-    if (entry.count >= 12 || attempts.size >= 5000 && !attempts.has(req.ip)) {
-      return res.status(429).json({ error: 'Слишком много попыток. Подождите минуту.' });
-    }
-    entry.count++;
-    attempts.set(req.ip, entry);
-    next();
-  };
+  const limitIP = fixedWindow();
+  const limitAccount = fixedWindow();
+  let hashing = 0;
+  const limited = (res) => res.status(429).set('Retry-After', '60').json({ error: 'Слишком много попыток. Подождите минуту.' });
+  const invalid = (res) => res.status(401).json({ error: 'Неверные данные для входа или восстановления' });
 
   app.get('/api/account', async (req, res) => {
     const account = await sessionAccount(db, sessionKey(req.headers));
     res.set('Cache-Control', 'no-store').json({ name: account?.name ?? null });
   });
 
-  app.post('/api/account/:action', (req, res, next) => {
+  app.post('/api/account/:action', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (req.headers.origin && !allowedOrigin(req.headers.origin, req.headers.host)) {
+      return res.status(403).json({ error: 'Запрос с другого сайта отклонён' });
+    }
     if (!req.is('application/json')) return res.status(415).json({ error: 'Ожидается JSON' });
-    next();
-  }, async (req, res, next) => {
-    if (req.params.action !== 'logout') return next();
-    const key = sessionKey(req.headers);
-    if (key) {
-      await db.query('DELETE FROM pulse_sessions WHERE token_hash = $1', [key]);
-      disconnectSession(key);
-    }
-    res.clearCookie(cookieName, cookie).json({ ok: true });
-  }, limit, async (req, res) => {
     const { action } = req.params;
-    if (action !== 'register' && action !== 'login') return res.sendStatus(404);
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim().toLowerCase() : '';
-    const password = req.body?.password;
-    if (!/^[a-z0-9_]{3,24}$/.test(name) || typeof password !== 'string' || password.length < 8 || password.length > 128) {
-      return res.status(400).json({ error: 'Логин: 3–24 латинские буквы, цифры или _. Пароль: 8–128 символов.' });
-    }
-    if (action === 'register') {
-      const salt = randomBytes(16).toString('hex');
-      const hash = await deriveKey(password, salt, 64);
-      const result = await db.query('INSERT INTO pulse_accounts VALUES ($1, $2) ON CONFLICT DO NOTHING',
-        [name, `${salt}:${hash.toString('hex')}`]);
-      if (!result.rowCount) return res.status(409).json({ error: 'Этот логин уже занят' });
-    } else {
-      const { rows } = await db.query('SELECT password_hash FROM pulse_accounts WHERE name = $1', [name]);
-      const stored = rows[0]?.password_hash;
-      const [salt, hash] = stored?.split(':') ?? ['0'.repeat(32), '0'.repeat(128)];
-      const candidate = await deriveKey(password, salt, 64);
-      if (!timingSafeEqual(candidate, Buffer.from(hash, 'hex')) || !stored) {
-        return res.status(401).json({ error: 'Неверный логин или пароль' });
-      }
-    }
     const previous = sessionKey(req.headers);
-    const token = randomBytes(32).toString('hex');
-    await db.query('INSERT INTO pulse_sessions (token_hash, name) VALUES ($1, $2)', [digest(token), name]);
-    if (previous) {
-      await db.query('DELETE FROM pulse_sessions WHERE token_hash = $1', [previous]);
-      disconnectSession(previous);
+    if (!limitIP(req.ip, 24, 60000)) return limited(res);
+    if (action === 'logout') {
+      if (previous) {
+        await db.query('DELETE FROM pulse_sessions WHERE token_hash = $1', [previous]);
+        disconnectSession(previous);
+      }
+      return res.clearCookie(cookieName, cookie).json({ ok: true });
     }
-    res.cookie(cookieName, token, { ...cookie, maxAge: sessionAge }).json({ name });
+
+    if (!['register', 'login', 'password', 'recovery-code', 'reset'].includes(action)) return res.sendStatus(404);
+    const session = ['password', 'recovery-code'].includes(action) ? await sessionAccount(db, previous) : null;
+    if (['password', 'recovery-code'].includes(action) && !session) return invalid(res);
+    const name = session?.name ?? canonicalName(req.body?.name);
+    const { password, newPassword, recoveryCode } = req.body ?? {};
+    if (!validName(name)) return res.status(400).json({ error: 'Логин: 3–24 латинские буквы, цифры или _.' });
+    if (action !== 'reset' && !validPassword(password, action === 'register' ? 12 : 8)
+        || ['password', 'reset'].includes(action) && !validPassword(newPassword)) {
+      return res.status(400).json({ error: 'Новый пароль должен содержать 12–128 символов.' });
+    }
+    if (action === 'reset' && (typeof recoveryCode !== 'string' || !/^[0-9a-f]{48}$/i.test(recoveryCode.trim()))) {
+      return invalid(res);
+    }
+    if (!limitAccount(`${name}:${action}`, 12, 60000) || hashing >= 2) return limited(res);
+
+    hashing++;
+    try {
+      const { rows } = await db.query('SELECT password_hash, recovery_hash FROM pulse_accounts WHERE name = $1', [name]);
+      const stored = rows[0];
+      if (action === 'register' && stored) return res.status(409).json({ error: 'Этот логин уже занят' });
+      if (action === 'reset') {
+        const candidate = digest(recoveryCode.trim().toLowerCase());
+        if (!equalHex(candidate, stored?.recovery_hash ?? '0'.repeat(64)) || !stored?.recovery_hash) return invalid(res);
+      } else if (action !== 'register' && !await checkPassword(password, stored?.password_hash)) {
+        return invalid(res);
+      }
+
+      const replacement = action === 'register' ? await hashPassword(password)
+        : ['password', 'reset'].includes(action) ? await hashPassword(newPassword)
+        : action === 'login' && !stored.password_hash.startsWith('scrypt-v1:') ? await hashPassword(password)
+        : null;
+      const issuedCode = action === 'recovery-code' ? randomBytes(24).toString('hex') : null;
+      const token = randomBytes(32).toString('hex');
+      const result = await transaction(db, async (client) => {
+        if (action === 'register') {
+          const inserted = await client.query(
+            'INSERT INTO pulse_accounts (name, password_hash) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+            [name, replacement],
+          );
+          if (!inserted.rowCount) return { conflict: true };
+        } else {
+          const locked = await client.query('SELECT password_hash, recovery_hash FROM pulse_accounts WHERE name = $1 FOR UPDATE', [name]);
+          const current = locked.rows[0];
+          if (!current || current.password_hash !== stored.password_hash
+              || action === 'reset' && current.recovery_hash !== stored.recovery_hash) return null;
+          if (session && !await sessionAccount(client, previous)) return null;
+          if (issuedCode) {
+            await client.query('UPDATE pulse_accounts SET recovery_hash = $2 WHERE name = $1', [name, digest(issuedCode)]);
+            return { recoveryCode: issuedCode };
+          }
+          if (replacement) {
+            await client.query(`UPDATE pulse_accounts SET password_hash = $2,
+              recovery_hash = CASE WHEN $3 THEN NULL ELSE recovery_hash END WHERE name = $1`,
+            [name, replacement, action === 'reset' || action === 'password']);
+          }
+        }
+        const revokeAll = ['password', 'reset'].includes(action);
+        const revoked = revokeAll
+          ? await client.query('DELETE FROM pulse_sessions WHERE name = $1 RETURNING token_hash', [name])
+          : await client.query('DELETE FROM pulse_sessions WHERE token_hash = $1 RETURNING token_hash', [previous]);
+        await client.query('INSERT INTO pulse_sessions (token_hash, name) VALUES ($1, $2)', [digest(token), name]);
+        return { revoked: revoked.rows };
+      });
+      if (!result) return invalid(res);
+      if (result.conflict) return res.status(409).json({ error: 'Этот логин уже занят' });
+      if (result.recoveryCode) return res.json({ recoveryCode: result.recoveryCode });
+      for (const { token_hash: key } of result.revoked) disconnectSession(key);
+      return res.cookie(cookieName, token, { ...cookie, maxAge: sessionAge }).json({ name });
+    } finally {
+      hashing--;
+    }
   });
 }

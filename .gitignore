@@ -1,5 +1,12 @@
 node_modules/
 .env
+.env.*
+*.dump
+*.backup
+.pgpass
+pgpass.conf
+playwright-report/
+test-results/
 .DS_Store
 npm-debug.log*
 coverage/

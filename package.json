@@ -7,17 +7,21 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node --test"
+    "test": "node --test test/server.test.js",
+    "test:browser": "playwright test",
+    "db:migrate": "node scripts/migrate.js"
   },
   "engines": {
     "node": ">=20"
   },
   "dependencies": {
     "express": "^5.1.0",
+    "helmet": "^9.0.0",
     "pg": "^8.23.1",
     "socket.io": "^4.8.1"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "socket.io-client": "^4.8.1"
   },
   "license": "MIT"

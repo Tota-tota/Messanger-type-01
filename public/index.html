@@ -5,9 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#11101b">
   <title>Pulse — командный мессенджер</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/dialogs.css">
 </head>
@@ -26,6 +23,7 @@
         <div class="join-row"><input id="password" type="password" minlength="8" maxlength="128" autocomplete="current-password" required></div>
         <div class="join-row"><button value="login">Войти</button><button value="register">Создать аккаунт</button></div>
         <p id="account-status" role="status"></p>
+        <button id="recover-account" type="button" class="secondary-button">Восстановить доступ</button>
       </form>
     </div>
   </section>
@@ -34,7 +32,7 @@
     <aside class="sidebar">
       <div class="brand"><span>◉</span> Pulse</div>
       <div class="workspace"><div class="workspace-mark">P</div><div><strong>Pulse Space</strong><small><i></i><span id="online">1</span> онлайн</small></div></div>
-      <div class="section-label">КАНАЛЫ <button aria-label="Добавить канал">＋</button></div>
+      <div class="section-label">КАНАЛЫ</div>
       <nav id="rooms">
         <button class="room active" data-room="general"><span>#</span> general</button>
         <button class="room" data-room="product"><span>#</span> product</button>
@@ -49,21 +47,41 @@
         <div id="search-results" aria-live="polite"></div>
         <nav id="dialogs" aria-label="Мои диалоги"></nav>
       </section>
-      <div class="profile"><div id="avatar" class="avatar"></div><div><strong id="profile-name"></strong><small><i></i> В сети</small></div><button id="logout" title="Выйти">↗</button></div>
+      <div class="profile"><div id="avatar" class="avatar"></div><div><strong id="profile-name"></strong><small><i></i> В сети</small></div><button id="account-settings" title="Настройки аккаунта" aria-label="Настройки аккаунта">⚙</button><button id="logout" title="Выйти" aria-label="Выйти">↗</button></div>
     </aside>
     <section class="chat">
       <header><button id="menu" class="menu">☰</button><div><h2># <span id="room-title">general</span></h2><p id="room-description">Главный канал команды</p></div><div class="header-actions"><span class="live"><i></i> LIVE</span></div></header>
       <button id="older-messages" type="button" hidden>Загрузить более ранние сообщения</button>
-      <div id="messages" class="messages"></div>
+      <button id="latest-messages" type="button" class="secondary-button" hidden>К новым сообщениям</button>
+      <div id="messages" class="messages" aria-label="Сообщения" tabindex="0"></div>
       <div id="typing" class="typing"></div>
       <div id="reply-preview" hidden>
         <div><strong id="reply-author"></strong><div id="reply-excerpt"></div></div>
         <button id="cancel-reply" type="button" aria-label="Отменить ответ">×</button>
       </div>
-      <form id="message-form" class="composer"><button type="button" class="add">＋</button><textarea id="message-input" rows="1" maxlength="1200" placeholder="Сообщение в #general"></textarea><span id="counter">0 / 1200</span><button class="send" aria-label="Отправить">↑</button></form>
+      <form id="message-form" class="composer"><textarea id="message-input" aria-label="Текст сообщения" rows="1" maxlength="1200" placeholder="Сообщение в #general"></textarea><span id="counter">0 / 1200</span><button class="send" aria-label="Отправить">↑</button></form>
     </section>
   </main>
-  <dialog id="message-management">
+  <dialog id="account-dialog" aria-labelledby="account-dialog-title">
+    <form id="account-settings-form">
+      <h3 id="account-dialog-title"></h3>
+      <label id="recover-name-field" hidden>Логин <input id="recover-name" autocomplete="username"></label>
+      <label id="recover-code-field" hidden>Код восстановления <input id="recover-code" autocomplete="off" spellcheck="false"></label>
+      <label id="current-password-field">Текущий пароль <input id="current-password" type="password" autocomplete="current-password"></label>
+      <label>Новый пароль <input id="new-password" type="password" minlength="12" maxlength="128" autocomplete="new-password"></label>
+      <p id="account-dialog-status" role="status"></p>
+      <div id="issued-code" hidden>
+        <p>Сохраните этот одноразовый код в надёжном месте. При повторном выпуске старый код перестанет работать.</p>
+        <input id="issued-code-value" aria-label="Одноразовый код восстановления" readonly>
+      </div>
+      <div class="management-actions">
+        <button id="close-account-dialog" type="button">Закрыть</button>
+        <button id="issue-recovery-code" type="button">Получить код восстановления</button>
+        <button id="save-account" type="submit"></button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="message-management" aria-labelledby="management-title">
     <form id="message-management-form">
       <h3 id="management-title"></h3>
       <label id="edit-message-field">Текст сообщения
@@ -77,7 +95,7 @@
       </div>
     </form>
   </dialog>
-  <div id="toast" class="toast"></div>
+  <div id="toast" class="toast" role="status"></div>
   <script src="/socket.io/socket.io.js"></script>
   <script type="module" src="/app.js"></script>
 </body>

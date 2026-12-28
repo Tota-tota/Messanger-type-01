@@ -8,6 +8,11 @@ let currentRoom = 'general';
 let currentPeer = null;
 let navigation = 0;
 let opening = false;
+let bufferedEvents = [];
+let historicalView = false;
+const latestButton = $('#latest-messages');
+let pendingSend = null;
+let sending = false;
 const visibleMessages = new Set();
 const messageChanges = new Map();
 const messageManagement = $('#message-management');
@@ -26,8 +31,13 @@ const descriptions = { general: 'Главный канал команды', prod
 $('#name').value = localStorage.getItem('pulse-name') || '';
 
 function initials(name) { return name.split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase(); }
-function safe(value) { const node = document.createElement('span'); node.textContent = value; return node.innerHTML; }
 function time(value) { return new Intl.DateTimeFormat('ru', { hour: '2-digit', minute: '2-digit' }).format(value); }
+function node(tag, className, text) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text !== undefined) element.textContent = text;
+  return element;
+}
 
 function createMessageElement(message) {
   if (visibleMessages.has(message.id)) return;
@@ -35,11 +45,18 @@ function createMessageElement(message) {
   if (change?.deleted) return;
   if (change?.revision > (message.revision ?? 0)) message = { ...message, ...change };
   visibleMessages.add(message.id);
-  const element = document.createElement('article');
-  element.className = 'message';
+  const element = node('article', 'message');
   element.dataset.id = message.id;
   element.dataset.revision = message.revision ?? 0;
-  element.innerHTML = `<div class="message-avatar" style="background:${safe(message.color)}">${safe(initials(message.name))}</div><div><div class="message-head"><strong>${safe(message.name)}</strong><time>${time(message.time)}</time></div><p>${safe(message.text)}</p><div class="reactions">${reactionButtons(message.reactions)}</div></div>`;
+  const avatar = node('div', 'message-avatar', initials(message.name));
+  if (/^#[0-9a-f]{6}$/i.test(message.color)) avatar.style.backgroundColor = message.color;
+  const content = node('div');
+  const head = node('div', 'message-head');
+  head.append(node('strong', null, message.name), node('time', null, time(message.time)));
+  const reactions = node('div', 'reactions');
+  reactions.append(...reactionButtons(message.reactions));
+  content.append(head, node('p', null, message.text), reactions);
+  element.append(avatar, content);
   if (currentPeer && message.replyTo) {
     const quote = document.createElement('button');
     quote.type = 'button';
@@ -105,18 +122,30 @@ function drawMessage(message) {
 }
 
 function reactionButtons(reactions = {}) {
-  return ['👍', '❤️', '🔥'].map((emoji) => `<button class="reaction ${reactions[emoji] ? '' : 'empty'}" data-emoji="${emoji}">${emoji}${reactions[emoji] ? ` ${reactions[emoji]}` : ''}</button>`).join('');
+  return ['👍', '❤️', '🔥'].map((emoji) => {
+    const count = Number(reactions[emoji]) || 0;
+    const button = node('button', count ? 'reaction' : 'reaction empty', count ? `${emoji} ${count}` : emoji);
+    button.type = 'button';
+    button.dataset.emoji = emoji;
+    return button;
+  });
 }
 
 function join(room, peer = null) {
   const request = ++navigation;
   opening = true;
+  bufferedEvents = [];
   olderButton.disabled = true;
   socket.timeout(8000).emit(peer ? 'dialog:open' : 'join', peer ? { peer } : { room }, (error, result) => {
     if (request !== navigation) return;
     opening = false;
     olderButton.disabled = false;
-    if (error || !result?.ok) return toast(result?.error || 'Не удалось открыть переписку');
+    const queued = bufferedEvents;
+    bufferedEvents = [];
+    if (error || !result?.ok) {
+      queued.forEach((apply) => apply());
+      return toast(result?.error || 'Не удалось открыть переписку');
+    }
     if (currentRoom !== result.room) {
       messageChanges.clear();
       setReplyDraft(null);
@@ -124,20 +153,25 @@ function join(room, peer = null) {
       input.value = '';
       input.style.height = 'auto';
       $('#counter').textContent = '0 / 1200';
+      pendingSend = null;
     }
     currentRoom = result.room;
     currentPeer = result.peer;
     if (currentPeer && result.readThrough !== null) saveReceipt(currentRoom, result.readThrough);
     pendingRead = null;
     historyCursor = result.nextCursor;
+    historicalView = false;
+    latestButton.hidden = true;
     olderButton.hidden = !historyCursor;
     visibleMessages.clear();
     messages.replaceChildren();
     result.messages.forEach(drawMessage);
+    queued.forEach((apply) => apply());
     messages.scrollTop = messages.scrollHeight;
     $('#room-title').textContent = currentPeer ? `@${currentPeer}` : currentRoom;
     $('#room-description').textContent = currentPeer ? 'Личная переписка' : descriptions[currentRoom];
     $('#typing').textContent = '';
+    $('#online').textContent = result.online;
     input.placeholder = currentPeer ? `Сообщение для @${currentPeer}` : `Сообщение в #${currentRoom}`;
     document.querySelectorAll('.room').forEach((button) => {
       button.classList.toggle('active', button.dataset.room === currentRoom || Boolean(currentPeer && button.dataset.peer === currentPeer));
@@ -177,6 +211,7 @@ async function loadEarlier() {
 }
 
 olderButton.addEventListener('click', loadEarlier);
+latestButton.addEventListener('click', () => join(currentRoom, currentPeer));
 
 function quoteExcerpt(text) {
   return Array.from(text).slice(0, 160).join('');
@@ -213,9 +248,24 @@ messages.addEventListener('click', async (event) => {
   const jump = ++jumpRequest;
   const selector = `[data-id="${CSS.escape(quote.dataset.original)}"]`;
   let original = messages.querySelector(selector);
-  while (!original && historyCursor) {
-    if (!await loadEarlier() || request !== navigation || jump !== jumpRequest || quote.disabled) return;
-    original = messages.querySelector(selector);
+  if (!original) {
+    olderButton.disabled = true;
+    try {
+      const result = await socket.timeout(8000).emitWithAck('dialog:around', { room: currentRoom, messageId: quote.dataset.original });
+      if (request !== navigation || jump !== jumpRequest || quote.disabled) return;
+      if (!result?.ok) return toast(result?.error || 'Исходное сообщение недоступно');
+      historicalView = true;
+      latestButton.hidden = false;
+      visibleMessages.clear();
+      messages.replaceChildren(...result.messages.map(createMessageElement).filter(Boolean));
+      historyCursor = result.nextCursor;
+      olderButton.hidden = !historyCursor;
+      original = messages.querySelector(selector);
+    } catch {
+      return toast('Не удалось найти исходное сообщение');
+    } finally {
+      if (request === navigation && jump === jumpRequest) olderButton.disabled = false;
+    }
   }
   if (!original) return toast('Исходное сообщение недоступно');
   highlightedMessage?.classList.remove('reply-highlight');
@@ -302,6 +352,84 @@ async function accountRequest(action, payload) {
   return result;
 }
 
+const accountDialog = $('#account-dialog');
+let recoveryMode = false;
+let accountSaving = false;
+
+function showAccountDialog(recovering) {
+  recoveryMode = recovering;
+  $('#account-dialog-title').textContent = recovering ? 'Восстановить доступ' : 'Настройки аккаунта';
+  $('#recover-name-field').hidden = !recovering;
+  $('#recover-code-field').hidden = !recovering;
+  $('#current-password-field').hidden = recovering;
+  $('#issue-recovery-code').hidden = recovering;
+  $('#save-account').textContent = recovering ? 'Восстановить доступ' : 'Сменить пароль';
+  $('#recover-name').value = recovering ? $('#name').value : '';
+  for (const id of ['#recover-code', '#current-password', '#new-password', '#issued-code-value']) $(id).value = '';
+  $('#issued-code').hidden = true;
+  $('#account-dialog-status').textContent = '';
+  accountDialog.showModal();
+  $(recovering ? '#recover-name' : '#current-password').focus();
+}
+
+$('#recover-account').addEventListener('click', () => showAccountDialog(true));
+$('#account-settings').addEventListener('click', () => showAccountDialog(false));
+$('#close-account-dialog').addEventListener('click', () => accountDialog.close());
+accountDialog.addEventListener('close', () => {
+  for (const id of ['#recover-code', '#current-password', '#new-password', '#issued-code-value']) $(id).value = '';
+  $('#issued-code').hidden = true;
+});
+
+async function updateAccount(action, data) {
+  if (accountSaving) return;
+  accountSaving = true;
+  const controls = [$('#issue-recovery-code'), $('#save-account'), $('#close-account-dialog')];
+  controls.forEach((control) => { control.disabled = true; });
+  const status = $('#account-dialog-status');
+  status.textContent = '';
+  try {
+    const result = await accountRequest(action, data);
+    if (result.recoveryCode && accountDialog.open) {
+      $('#issued-code-value').value = result.recoveryCode;
+      $('#issued-code').hidden = false;
+      $('#current-password').value = '';
+      $('#issued-code-value').focus();
+      $('#issued-code-value').select();
+    } else if (!result.recoveryCode) {
+      location.reload();
+    }
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    accountSaving = false;
+    controls.forEach((control) => { control.disabled = false; });
+  }
+}
+
+accountDialog.addEventListener('cancel', (event) => {
+  if (accountSaving) event.preventDefault();
+});
+$('#issue-recovery-code').addEventListener('click', () => {
+  if (!$('#current-password').value) {
+    $('#account-dialog-status').textContent = 'Введите текущий пароль';
+    return;
+  }
+  updateAccount('recovery-code', { password: $('#current-password').value });
+});
+$('#account-settings-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const newPassword = $('#new-password').value;
+  if (newPassword.length < 12) {
+    $('#account-dialog-status').textContent = 'Новый пароль должен содержать хотя бы 12 символов';
+    return;
+  }
+  if (recoveryMode) {
+    updateAccount('reset', { name: $('#recover-name').value, recoveryCode: $('#recover-code').value, newPassword });
+  } else {
+    updateAccount('password', { password: $('#current-password').value, newPassword });
+  }
+});
+
 $('#join-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const buttons = [...event.currentTarget.querySelectorAll('button')];
@@ -325,24 +453,43 @@ $('#join-form').addEventListener('submit', async (event) => {
 $('#message-form').addEventListener('submit', (event) => {
   event.preventDefault(); const text = input.value.trim(); if (!text) return;
   if (opening || !socket.connected) return toast('Дождитесь подключения к переписке');
+  if (sending) return;
   const draft = input.value;
   const destination = currentRoom;
   const reply = replyDraft;
-  socket.timeout(8000).emit('message', { text, replyTo: reply?.id }, (error, result) => {
-    if (error || !result?.ok) return toast(result?.error || 'Отправка не подтверждена');
+  const replyTo = reply?.id ?? null;
+  if (!pendingSend || pendingSend.room !== destination || pendingSend.text !== text || pendingSend.replyTo !== replyTo) {
+    pendingSend = { room: destination, text, replyTo, requestId: crypto.randomUUID() };
+  }
+  const payload = pendingSend;
+  sending = true;
+  socket.timeout(8000).emit('message', payload, (error, result) => {
+    sending = false;
+    if (error || !result?.ok) return toast(result?.error || 'Отправка не подтверждена. Можно повторить.');
+    if (pendingSend === payload) pendingSend = null;
     if (currentRoom !== destination || input.value !== draft) return;
     if (replyDraft === reply) setReplyDraft(null);
     input.value = '';
     input.style.height = 'auto';
     $('#counter').textContent = '0 / 1200';
     socket.emit('typing', false);
+    if (historicalView) join(currentRoom, currentPeer);
   });
 });
 
 input.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); $('#message-form').requestSubmit(); } });
+let typingSentAt = 0;
 input.addEventListener('input', () => {
   input.style.height = 'auto'; input.style.height = `${input.scrollHeight}px`; $('#counter').textContent = `${input.value.length} / 1200`;
-  socket.emit('typing', true); clearTimeout(typingTimer); typingTimer = setTimeout(() => socket.emit('typing', false), 900);
+  if (Date.now() - typingSentAt >= 900) {
+    socket.emit('typing', true);
+    typingSentAt = Date.now();
+  }
+  clearTimeout(typingTimer);
+  typingTimer = setTimeout(() => {
+    typingSentAt = 0;
+    socket.emit('typing', false);
+  }, 900);
 });
 
 $('#rooms').addEventListener('click', (event) => { const button = event.target.closest('.room'); if (button) join(button.dataset.room); });
@@ -396,8 +543,19 @@ $('#logout').addEventListener('click', async () => {
   }
 });
 
-socket.on('message', (message) => {
+function onRoomEvent(event, apply) {
+  socket.on(event, (payload) => {
+    if (opening) {
+      if (bufferedEvents.length < 1000) bufferedEvents.push(() => apply(payload));
+      return;
+    }
+    apply(payload);
+  });
+}
+
+onRoomEvent('message', (message) => {
   if (message.room !== currentRoom) return;
+  if (historicalView) return;
   drawMessage(message);
   if (currentPeer && message.name !== currentName) {
     pendingRead = message.id;
@@ -405,7 +563,7 @@ socket.on('message', (message) => {
   }
 });
 socket.on('dialogs:changed', refreshDialogs);
-socket.on('message:edited', ({ room, messageId, text, revision }) => {
+onRoomEvent('message:edited', ({ room, messageId, text, revision }) => {
   if (room !== currentRoom) return;
   const previous = messageChanges.get(messageId);
   if (previous?.deleted || previous?.revision >= revision) return;
@@ -420,7 +578,7 @@ socket.on('message:edited', ({ room, messageId, text, revision }) => {
   element.querySelector('p').textContent = text;
   showEditedLabel(element);
 });
-socket.on('message:deleted', ({ room, messageId }) => {
+onRoomEvent('message:deleted', ({ room, messageId }) => {
   if (room !== currentRoom) return;
   messageChanges.set(messageId, { deleted: true });
   for (const quote of messages.querySelectorAll(`.message-quote[data-original="${CSS.escape(messageId)}"]`)) {
@@ -440,8 +598,14 @@ socket.on('dialog:receipt', ({ room, through }) => {
   }
 });
 socket.on('presence', ({ online }) => $('#online').textContent = online);
-socket.on('typing', ({ name, active }) => { $('#typing').textContent = active ? `${name} печатает…` : ''; });
-socket.on('reaction', ({ messageId, reactions }) => { const target = messages.querySelector(`[data-id="${CSS.escape(messageId)}"] .reactions`); if (target) target.innerHTML = reactionButtons(reactions); });
+socket.on('typing', ({ room, name, active }) => {
+  if (room === currentRoom) $('#typing').textContent = active ? `${name} печатает…` : '';
+});
+onRoomEvent('reaction', ({ room, messageId, reactions }) => {
+  if (room !== currentRoom) return;
+  const target = messages.querySelector(`[data-id="${CSS.escape(messageId)}"] .reactions`);
+  if (target) target.replaceChildren(...reactionButtons(reactions));
+});
 socket.on('disconnect', () => toast('Связь потеряна. Переподключаемся…'));
 socket.on('connect', () => {
   if (!welcome.classList.contains('hidden')) return;
@@ -458,7 +622,7 @@ socket.on('connect_error', (error) => {
   }
 });
 socket.on('disconnect', (reason) => {
-  if (reason === 'io server disconnect') location.reload();
+  if (reason === 'io server disconnect' && !accountSaving) location.reload();
 });
 
 fetch('/api/account').then(async (response) => {

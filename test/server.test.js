@@ -16,6 +16,7 @@ async function start() {
   const { httpServer, io } = createChatServer(db);
   await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
   return {
+    db,
     url: `http://127.0.0.1:${httpServer.address().port}`,
     async close() {
       await io.close();
@@ -79,8 +80,9 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     assert.equal(message.id, messageId);
     assert.equal(message.name, alice.name);
     const reaction = once(receiver, 'reaction');
-    sender.emit('react', { messageId, emoji: '👍' });
+    assert.equal((await sender.timeout(2000).emitWithAck('react', { messageId, emoji: '👍' })).applied, true);
     assert.equal((await reaction)[0].reactions['👍'], 1);
+    assert.equal((await sender.timeout(2000).emitWithAck('react', { messageId, emoji: '👍' })).applied, false);
     const outsiderRegistration = await account(first.url, 'register', { ...alice, name: `other_${suffix}` });
     const outsider = await connect(first.url, outsiderRegistration.headers.get('set-cookie').split(';')[0]);
     const call = (socket, event, data = {}) => socket.timeout(2000).emitWithAck(event, data);
@@ -119,11 +121,17 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     assert.deepEqual((await call(outsider, 'dialog:open', { peer: bob.name })).messages, []);
     assert.equal(leaked, false);
     const sentIds = [directId, (await call(receiver, 'dialog:open', { peer: alice.name })).messages[1].id];
-    for (let index = 0; index < 203; index++) {
-      const sentPageMessage = await call(sender, 'message', { text: `History item ${index}` });
-      assert.equal(sentPageMessage.ok, true);
-      sentIds.push(sentPageMessage.id);
-    }
+    const { rows: fixtures } = await first.db.query(`
+      WITH fixture AS (
+        SELECT n, gen_random_uuid() AS id FROM generate_series(1, 203) n
+      ), saved AS (
+        INSERT INTO pulse_messages (id, room, body)
+        SELECT id, $1, jsonb_build_object('id', id, 'room', $1::text, 'name', $2::text,
+          'text', 'History item ' || n, 'color', '#8067ff', 'time', 1700000000000::bigint, 'reactions', '{}'::jsonb)
+        FROM fixture ORDER BY n RETURNING id, sequence
+      ) SELECT id FROM saved ORDER BY sequence
+    `, [opened.room, alice.name]);
+    sentIds.push(...fixtures.map(({ id }) => id));
     const recent = await call(receiver, 'dialog:open', { peer: alice.name });
     assert.deepEqual(recent.messages.map(({ id }) => id), sentIds.slice(105));
     const cursor = { room: recent.room, before: recent.nextCursor };
@@ -135,6 +143,10 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     const oldest = await call(receiver, 'dialog:history', { ...cursor, before: older.nextCursor });
     assert.deepEqual(oldest.messages.map(({ id }) => id), sentIds.slice(0, 5));
     assert.equal(oldest.nextCursor, null);
+    const around = await call(receiver, 'dialog:around', { room: recent.room, messageId: directId });
+    assert.ok(around.ok);
+    assert.equal(around.messages.at(-1).id, directId);
+    assert.equal((await call(outsider, 'dialog:around', { room: recent.room, messageId: directId })).ok, false);
     assert.equal((await call(outsider, 'message', { text: 'Cross-dialog quote', replyTo: directId })).ok, false);
     const liveQuote = once(sender, 'message');
     const quoted = await call(receiver, 'message', { text: 'Reply to an old message', replyTo: directId });
@@ -148,13 +160,20 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     const editEvent = once(receiver, 'message:edited');
     assert.equal((await call(sender, 'message:edit', { ...target, text: 'Edited private message' })).ok, true);
     assert.deepEqual((await editEvent)[0], { ...target, text: 'Edited private message', revision: 1 });
-    const disposable = await call(sender, 'message', { text: 'Delete this draft' });
+    const draft = { room: opened.room, text: 'Delete this draft', requestId: crypto.randomUUID() };
+    const [disposable, retry] = await Promise.all([
+      call(sender, 'message', draft), call(sender, 'message', draft),
+    ]);
     assert.equal(disposable.ok, true);
+    assert.deepEqual(retry, disposable);
+    const copies = await first.db.query('SELECT id FROM pulse_messages WHERE id = $1', [disposable.id]);
+    assert.equal(copies.rowCount, 1);
     deletedId = disposable.id;
     assert.equal((await call(receiver, 'message', { text: 'Reply to message that will be deleted', replyTo: deletedId })).ok, true);
     const deleteEvent = once(receiver, 'message:deleted');
     assert.equal((await call(sender, 'message:delete', { ...target, messageId: deletedId })).ok, true);
     assert.deepEqual((await deleteEvent)[0], { room: opened.room, messageId: deletedId });
+    assert.deepEqual(await call(sender, 'message', draft), disposable);
     assert.equal((await call(receiver, 'message', { text: 'Reply to deleted message', replyTo: deletedId })).ok, false);
   } finally {
     await first.close();
@@ -182,5 +201,86 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     assert.equal((await account(second.url, 'login', alice)).status, 200);
   } finally {
     await second.close();
+  }
+});
+
+test('security headers, account recovery, and revocation', { timeout: 20000 }, async () => {
+  const server = await start();
+  try {
+    const homepage = await fetch(server.url);
+    assert.match(homepage.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+    assert.equal(homepage.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(homepage.headers.get('x-powered-by'), null);
+    const credentials = { name: `recover_${crypto.randomUUID().slice(0, 8)}`, password: 'initial-password-1' };
+    const registration = await account(server.url, 'register', credentials);
+    assert.equal(registration.status, 200);
+    const cookie = registration.headers.get('set-cookie').split(';')[0];
+    const socket = await connect(server.url, cookie);
+    const issued = await account(server.url, 'recovery-code', { password: credentials.password }, cookie);
+    const { recoveryCode } = await issued.json();
+    assert.match(recoveryCode, /^[0-9a-f]{48}$/);
+    assert.equal(issued.headers.get('cache-control'), 'no-store');
+    const change = { name: credentials.name, recoveryCode, newPassword: 'updated-password-2' };
+    const disconnected = once(socket, 'disconnect');
+    assert.equal((await account(server.url, 'reset', change)).status, 200);
+    await disconnected;
+    assert.equal((await account(server.url, 'reset', change)).status, 401);
+    assert.equal((await account(server.url, 'login', credentials)).status, 401);
+    const current = await account(server.url, 'login', { ...credentials, password: change.newPassword });
+    assert.equal(current.status, 200);
+    const currentCookie = current.headers.get('set-cookie').split(';')[0];
+    const changed = await account(server.url, 'password',
+      { password: change.newPassword, newPassword: 'another-password-3' }, currentCookie);
+    assert.equal(changed.status, 200);
+    assert.equal((await account(server.url, 'login', { ...credentials, password: 'another-password-3' })).status, 200);
+    await assert.rejects(connect(server.url, currentCookie), /Требуется вход/);
+  } finally {
+    await server.close();
+  }
+});
+
+test('a message sent between the history snapshot and join acknowledgement is delivered', { timeout: 15000 }, async () => {
+  const server = await start();
+  const query = server.db.query.bind(server.db);
+  let resume;
+  try {
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const names = [`race_a_${suffix}`, `race_b_${suffix}`];
+    const sockets = [];
+    for (const name of names) {
+      const response = await account(server.url, 'register', { name, password: 'browser-race-password' });
+      assert.equal(response.status, 200);
+      sockets.push(await connect(server.url, response.headers.get('set-cookie').split(';')[0]));
+    }
+    const [sender, receiver] = sockets;
+    const call = (socket, event, data = {}) => socket.timeout(4000).emitWithAck(event, data);
+    const join = await call(sender, 'dialog:open', { peer: names[1] });
+    let captured;
+    const snapshot = new Promise((resolve) => { captured = resolve; });
+    const held = new Promise((resolve) => { resume = resolve; });
+    server.db.query = async (sql, args) => {
+      const result = await query(sql, args);
+      if (sql.includes('SELECT m.sequence, m.body') && args[0] === join.room) {
+        captured();
+        await held;
+      }
+      return result;
+    };
+    const pendingJoin = call(receiver, 'dialog:open', { peer: names[0] });
+    await snapshot;
+    const arriving = once(receiver, 'message');
+    const sent = await call(sender, 'message', { text: 'Arrived during history loading', room: join.room });
+    const [message] = await arriving;
+    resume();
+    assert.equal((await pendingJoin).messages.length, 0);
+    assert.equal(message.id, sent.id);
+    for (let index = 0; index < 30; index++) {
+      assert.equal((await call(sender, 'user:search', { query: names[1] })).ok, true);
+    }
+    assert.equal((await call(sender, 'user:search', { query: names[1] })).ok, false);
+  } finally {
+    resume?.();
+    server.db.query = query;
+    await server.close();
   }
 });

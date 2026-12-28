@@ -3,8 +3,10 @@ import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { Server } from 'socket.io';
+import helmet from 'helmet';
 import { mountAuth, sessionAccount, sessionKey } from './auth.js';
 import { openStorage } from './storage.js';
+import { fixedWindow } from './limits.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MAX_MESSAGES = 100;
@@ -35,15 +37,57 @@ export async function publicRooms(db) {
 export function createChatServer(db) {
   const users = new Map();
   const app = express();
+  const eventLimit = fixedWindow({ maxKeys: 12000 });
+  const connectionLimit = fixedWindow();
+  const connectionCounts = new Map();
+  const allowedOrigin = (origin, host) => {
+    try {
+      const configured = process.env.PULSE_ORIGIN || process.env.RENDER_EXTERNAL_URL;
+      const parsed = new URL(origin);
+      return configured ? parsed.origin === new URL(configured).origin
+        : ['http:', 'https:'].includes(parsed.protocol) && parsed.host === host;
+    } catch {
+      return false;
+    }
+  };
+  const production = process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
   if (process.env.RENDER === 'true') app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use(helmet({
+    strictTransportSecurity: production,
+    contentSecurityPolicy: {
+      directives: {
+        'style-src': ["'self'"],
+        'connect-src': ["'self'", ...(process.env.RENDER_EXTERNAL_HOSTNAME ? [`wss://${process.env.RENDER_EXTERNAL_HOSTNAME}`] : [])],
+        'frame-ancestors': ["'none'"],
+        'upgrade-insecure-requests': production ? [] : null,
+      },
+    },
+    frameguard: { action: 'deny' },
+  }));
   app.use(express.json({ limit: '4kb' }));
   app.use(express.static(join(__dirname, 'public')));
   const httpServer = createServer(app);
-  const io = new Server(httpServer, { maxHttpBufferSize: 8192 });
-  mountAuth(app, db, (key) => io.in(`session:${key}`).disconnectSockets(true));
+  const io = new Server(httpServer, { maxHttpBufferSize: 8192, serveClient: true });
+  io.engine.use((req, _res, next) => {
+    if (req._query?.sid) return next();
+    if (req.headers.origin && !allowedOrigin(req.headers.origin, req.headers.host)) return next(new Error('Origin denied'));
+    const forwarded = String(req.headers['x-forwarded-for'] ?? '').split(',').at(-1).trim();
+    const ip = process.env.RENDER === 'true' && forwarded ? forwarded : req.socket.remoteAddress;
+    if (io.engine.clientsCount >= 250 || !connectionLimit(ip, 45, 60000)) return next(new Error('Connection limit'));
+    next();
+  });
+  mountAuth(app, db, (key) => io.in(`session:${key}`).disconnectSockets(true), allowedOrigin);
+  let healthProbe;
+  let healthExpires = 0;
   app.get('/api/health', async (_req, res) => {
-    await db.query('SELECT 1');
-    res.json({ status: 'ok', users: users.size, rooms: rooms.size });
+    res.set('Cache-Control', 'no-store');
+    if (!healthProbe || Date.now() >= healthExpires) {
+      healthExpires = Infinity;
+      healthProbe = db.query('SELECT 1').finally(() => { healthExpires = Date.now() + 5000; });
+    }
+    await healthProbe;
+    res.json({ status: 'ok', users: onlineCount(), rooms: rooms.size });
   });
   app.get('/api/rooms', async (_req, res) => res.json(await publicRooms(db)));
   app.use((error, _req, res, _next) => {
@@ -57,12 +101,13 @@ export function createChatServer(db) {
   io.use(async (socket, next) => {
     try {
       const origin = socket.handshake.headers.origin;
-      if (origin && new URL(origin).host !== socket.handshake.headers.host) {
+      if (origin && !allowedOrigin(origin, socket.handshake.headers.host)) {
         return next(new Error('Origin denied'));
       }
       const key = sessionKey(socket.handshake.headers);
       const account = await sessionAccount(db, key);
       if (!account) return next(new Error('Требуется вход'));
+      if ((connectionCounts.get(account.name) ?? 0) >= 8) return next(new Error('Слишком много подключений'));
       socket.data.account = account;
       socket.data.sessionKey = key;
       next();
@@ -81,11 +126,32 @@ export function createChatServer(db) {
     }
   };
 
-  const sendPresence = () => io.emit('presence', { online: users.size });
+  const onlineCount = () => new Set([...users.values()].map(({ name }) => name)).size;
+  let lastOnline = -1;
+  const sendPresence = () => {
+    const online = onlineCount();
+    if (online !== lastOnline) {
+      lastOnline = online;
+      io.emit('presence', { online });
+    }
+  };
+  const budgets = new Map([
+    ['message', 60], ['message:edit', 60], ['message:delete', 40], ['react', 60],
+    ['user:search', 30], ['dialog:open', 40], ['dialog:history', 60], ['dialog:around', 30],
+    ['dialogs:list', 160], ['dialog:read', 120], ['typing', 160], ['join', 40],
+  ]);
 
   io.on('connection', (socket) => {
     const name = socket.data.account.name;
     let joinVersion = 0;
+    let joining = Promise.resolve();
+    connectionCounts.set(name, (connectionCounts.get(name) ?? 0) + 1);
+    socket.use(([event, ...args], next) => {
+      if (budgets.has(event) && eventLimit(`${name}:all`, 450, 60000)
+          && eventLimit(`${name}:${event}`, budgets.get(event), 60000)) return next();
+      const ack = args.at(-1);
+      if (typeof ack === 'function') ack({ ok: false, error: 'Слишком много действий. Подождите немного.' });
+    });
     socket.join(`session:${socket.data.sessionKey}`);
     socket.join(`account:${name}`);
     const expires = setTimeout(() => socket.disconnect(true),
@@ -131,6 +197,20 @@ export function createChatServer(db) {
     }
 
     async function joinRoom(room, peer, version, reply) {
+      const task = joining.then(async () => {
+        if (!socket.connected || version !== joinVersion) return reply({ ok: false });
+        await socket.join(room);
+        try {
+          await finishJoin(room, peer, version, reply);
+        } finally {
+          if (users.get(socket.id)?.room !== room) await socket.leave(room);
+        }
+      });
+      joining = task.catch(() => {});
+      return task;
+    }
+
+    async function finishJoin(room, peer, version, reply) {
       const page = await historyPage(room, null);
       if (!socket.connected || version !== joinVersion) return reply({ ok: false });
       const latest = page.messages.at(-1);
@@ -145,13 +225,12 @@ export function createChatServer(db) {
       }
       if (!socket.connected || version !== joinVersion) return reply({ ok: false });
       const previous = users.get(socket.id);
-      if (previous) socket.leave(previous.room);
+      if (previous && previous.room !== room) socket.leave(previous.room);
       users.set(socket.id, { name, room, peer });
-      socket.join(room);
       reply({
         ok: true, room, peer,
         messages: [...(rooms.get(room) ?? []), ...page.messages],
-        nextCursor: peer ? page.nextCursor : null, readThrough,
+        nextCursor: page.nextCursor, readThrough, online: onlineCount(),
       });
       sendPresence();
     }
@@ -177,9 +256,9 @@ export function createChatServer(db) {
         SELECT CASE WHEN d.first_name = $1 THEN d.second_name ELSE d.first_name END AS peer,
           (
             SELECT count(*)::integer FROM pulse_messages m
-            WHERE m.room = d.room AND m.sequence >
+            WHERE m.room = d.room AND m.room LIKE 'dm:%' AND m.sequence >
               CASE WHEN d.first_name = $1 THEN d.first_read ELSE d.second_read END
-              AND m.body->>'name' <> $1
+              AND m.body->>'name' = CASE WHEN d.first_name = $1 THEN d.second_name ELSE d.first_name END
           ) AS unread
         FROM pulse_dialogs d
         JOIN LATERAL (
@@ -211,7 +290,7 @@ export function createChatServer(db) {
     socket.on('dialog:history', handle(async (payload, reply) => {
       const dialog = users.get(socket.id);
       const { room, before } = payload ?? {};
-      if (!dialog?.peer || room !== dialog.room) {
+      if (!dialog || room !== dialog.room) {
         return reply({ ok: false, error: 'Откройте нужный диалог' });
       }
       if (typeof before !== 'string' || !/^[1-9][0-9]{0,18}$/.test(before) || BigInt(before) > MAX_SEQUENCE) {
@@ -219,6 +298,20 @@ export function createChatServer(db) {
       }
       const page = await historyPage(dialog.room, before);
       if (dialog !== users.get(socket.id)) return reply({ ok: false });
+      reply({ ok: true, ...page });
+    }));
+
+    socket.on('dialog:around', handle(async (payload, reply) => {
+      const dialog = users.get(socket.id);
+      const { room, messageId } = payload ?? {};
+      if (!dialog?.peer || room !== dialog.room || typeof messageId !== 'string'
+          || !messageIdPattern.test(messageId)) return reply({ ok: false, error: 'Сообщение недоступно' });
+      const { rows } = await db.query('SELECT sequence FROM pulse_messages WHERE room = $1 AND id = $2', [room, messageId]);
+      if (!rows.length) return reply({ ok: false, error: 'Исходное сообщение недоступно' });
+      const page = await historyPage(room, (BigInt(rows[0].sequence) + 1n).toString());
+      if (dialog !== users.get(socket.id) || !page.messages.some(({ id }) => id === messageId)) {
+        return reply({ ok: false, error: 'Исходное сообщение недоступно' });
+      }
       reply({ ok: true, ...page });
     }));
 
@@ -234,10 +327,22 @@ export function createChatServer(db) {
     }));
 
     socket.on('message', handle(async (payload, reply) => {
-      const { text, replyTo } = payload ?? {};
+      const { text, replyTo, requestId, room: destination } = payload ?? {};
       const user = users.get(socket.id);
       const safeText = cleanText(text);
       if (!user || !safeText) return reply({ ok: false, error: 'Пустое сообщение' });
+      if (destination != null && destination !== user.room
+          || requestId != null && (typeof requestId !== 'string' || !messageIdPattern.test(requestId))) {
+        return reply({ ok: false, error: 'Проверьте получателя сообщения' });
+      }
+      if (requestId) {
+        const { rows } = await db.query(
+          'SELECT message_id, room FROM pulse_send_requests WHERE author = $1 AND request_id = $2', [name, requestId],
+        );
+        if (rows.length) return reply(rows[0].room === user.room
+          ? { ok: true, id: rows[0].message_id }
+          : { ok: false, error: 'Запрос уже использован в другом чате' });
+      }
       const message = {
         id: crypto.randomUUID(), room: user.room, text: safeText, name: user.name,
         color: colorFor(user.name), time: Date.now(), reactions: {},
@@ -258,8 +363,26 @@ export function createChatServer(db) {
         quote = rows[0];
         message.replyTo = quote.id;
       }
-      const { rows } = await db.query('INSERT INTO pulse_messages (id, room, body) VALUES ($1, $2, $3) RETURNING sequence',
-        [message.id, message.room, message]);
+      if (!socket.connected || users.get(socket.id) !== user) return reply({ ok: false, error: 'Чат изменился' });
+      const { rows } = requestId
+        ? await db.query(`
+          WITH claim AS (
+            INSERT INTO pulse_send_requests (author, request_id, message_id, room)
+            VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING message_id
+          )
+          INSERT INTO pulse_messages (id, room, body)
+          SELECT message_id, $4, $5 FROM claim RETURNING sequence
+        `, [name, requestId, message.id, message.room, message])
+        : await db.query('INSERT INTO pulse_messages (id, room, body) VALUES ($1, $2, $3) RETURNING sequence',
+          [message.id, message.room, message]);
+      if (!rows.length) {
+        const retry = await db.query(
+          'SELECT message_id FROM pulse_send_requests WHERE author = $1 AND request_id = $2 AND room = $3',
+          [name, requestId, user.room],
+        );
+        return reply(retry.rows.length ? { ok: true, id: retry.rows[0].message_id }
+          : { ok: false, error: 'Запрос уже использован в другом чате' });
+      }
       io.to(user.room).emit('message', user.peer ? { ...message, quote, sequence: rows[0].sequence } : message);
       if (user.peer) io.to(`account:${name}`).to(`account:${user.peer}`).emit('dialogs:changed');
       reply({ ok: true, id: message.id });
@@ -307,26 +430,35 @@ export function createChatServer(db) {
 
     socket.on('typing', (active) => {
       const user = users.get(socket.id);
-      if (user) socket.to(user.room).emit('typing', { name: user.name, active: Boolean(active) });
+      if (user) socket.to(user.room).emit('typing', { room: user.room, name: user.name, active: Boolean(active) });
     });
 
-    socket.on('react', handle(async (payload) => {
+    socket.on('react', handle(async (payload, reply) => {
       const { messageId, emoji } = payload ?? {};
       const user = users.get(socket.id);
-      if (!user || typeof messageId !== 'string' || !/^[0-9a-f-]{36}$/.test(messageId)
+      if (!user || typeof messageId !== 'string' || !messageIdPattern.test(messageId)
           || !['👍', '❤️', '🔥'].includes(emoji)) return;
       const { rows } = await db.query(`
+        WITH vote AS (
+          INSERT INTO pulse_reaction_votes (message_id, author, emoji)
+          SELECT id, $4, $3 FROM pulse_messages WHERE id = $1 AND room = $2
+          ON CONFLICT DO NOTHING RETURNING message_id
+        )
         UPDATE pulse_messages
         SET body = jsonb_set(body, ARRAY['reactions', $3],
           to_jsonb(COALESCE((body->'reactions'->>$3)::integer, 0) + 1))
-        WHERE id = $1 AND room = $2
+        WHERE id IN (SELECT message_id FROM vote)
         RETURNING body->'reactions' AS reactions
-      `, [messageId, user.room, emoji]);
-      if (rows.length) io.to(user.room).emit('reaction', { messageId, reactions: rows[0].reactions });
+      `, [messageId, user.room, emoji, name]);
+      if (rows.length) io.to(user.room).emit('reaction', { room: user.room, messageId, reactions: rows[0].reactions });
+      reply({ ok: true, applied: rows.length > 0 });
     }));
 
     socket.on('disconnect', () => {
       clearTimeout(expires);
+      const remaining = connectionCounts.get(name) - 1;
+      if (remaining) connectionCounts.set(name, remaining);
+      else connectionCounts.delete(name);
       users.delete(socket.id);
       sendPresence();
     });
@@ -342,8 +474,26 @@ function colorFor(value) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const db = await openStorage(process.env.DATABASE_URL);
-  const { httpServer } = createChatServer(db);
+  const db = await openStorage(process.env.DATABASE_URL, { runMigrations: process.env.PULSE_SKIP_MIGRATIONS !== '1' });
+  const { httpServer, io } = createChatServer(db);
+  const clean = () => db.query(`
+    DELETE FROM pulse_sessions WHERE expires_at <= now();
+    DELETE FROM pulse_send_requests WHERE created_at < now() - interval '7 days';
+  `).catch((error) => console.error('Maintenance failed:', error.code));
+  void clean();
+  const maintenance = setInterval(clean, 60 * 60 * 1000).unref();
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.once(signal, async () => {
+      clearInterval(maintenance);
+      const deadline = setTimeout(() => process.exit(1), 10000).unref();
+      try {
+        await io.close();
+        await db.end();
+      } finally {
+        clearTimeout(deadline);
+      }
+    });
+  }
   const port = Number(process.env.PORT) || 3000;
   httpServer.listen(port, () => console.log(`Pulse is running at http://localhost:${port}`));
 }
