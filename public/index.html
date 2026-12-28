@@ -17,12 +17,15 @@
       <div class="logo"><span>◉</span> Pulse</div>
       <p class="eyebrow">REAL-TIME MESSENGER</p>
       <h1>Разговоры, которые<br><em>двигают вперёд.</em></h1>
-      <p class="intro">Лёгкий командный чат без регистрации. Введите имя — и вы уже внутри.</p>
+      <p class="intro">Войдите или создайте аккаунт, чтобы присоединиться к чату.</p>
       <form id="join-form">
-        <label for="name">Как вас называть?</label>
-        <div class="join-row"><input id="name" maxlength="24" placeholder="Например, Алекс" autocomplete="name" required><button>Войти <span>→</span></button></div>
+        <label for="name">Логин</label>
+        <div class="join-row"><input id="name" minlength="3" maxlength="24" pattern="[A-Za-z0-9_]{3,24}" placeholder="Латинские буквы, цифры или _" autocomplete="username" required></div>
+        <label for="password">Пароль</label>
+        <div class="join-row"><input id="password" type="password" minlength="8" maxlength="128" autocomplete="current-password" required></div>
+        <div class="join-row"><button value="login">Войти</button><button value="register">Создать аккаунт</button></div>
+        <p id="account-status" role="status"></p>
       </form>
-      <div class="trust"><span>● Мгновенное подключение</span><span>● Без аккаунта</span></div>
     </div>
   </section>
 

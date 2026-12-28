@@ -1,15 +1,15 @@
-const socket = io();
+const socket = io({ autoConnect: false });
 const $ = (selector) => document.querySelector(selector);
 const welcome = $('#welcome');
 const app = $('#app');
 const messages = $('#messages');
 const input = $('#message-input');
 let currentRoom = 'general';
-let currentName = localStorage.getItem('pulse-name') || '';
+let currentName = '';
 let typingTimer;
 const descriptions = { general: 'Главный канал команды', product: 'Продукт, идеи и планы', random: 'Разговоры не по теме' };
 
-$('#name').value = currentName;
+$('#name').value = localStorage.getItem('pulse-name') || '';
 
 function initials(name) { return name.split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase(); }
 function safe(value) { const node = document.createElement('span'); node.textContent = value; return node.innerHTML; }
@@ -29,7 +29,7 @@ function reactionButtons(reactions = {}) {
 }
 
 function join(room) {
-  socket.emit('join', { name: currentName, room }, (result) => {
+  socket.emit('join', { room }, (result) => {
     if (!result.ok) return toast('Не удалось войти в канал');
     currentRoom = result.room;
     messages.replaceChildren();
@@ -45,19 +45,50 @@ function join(room) {
 function enter() {
   welcome.classList.add('hidden'); app.classList.remove('hidden');
   $('#profile-name').textContent = currentName; $('#avatar').textContent = initials(currentName);
-  join(currentRoom); input.focus();
+  socket.connect();
+  input.focus();
 }
 
-$('#join-form').addEventListener('submit', (event) => {
-  event.preventDefault(); currentName = $('#name').value.trim().slice(0, 24);
-  if (!currentName) return;
-  localStorage.setItem('pulse-name', currentName); enter();
+async function accountRequest(action, payload) {
+  const response = await fetch(`/api/account/${action}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || 'Запрос не выполнен');
+  return result;
+}
+
+$('#join-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const buttons = [...event.currentTarget.querySelectorAll('button')];
+  buttons.forEach((button) => { button.disabled = true; });
+  const status = $('#account-status');
+  status.textContent = '';
+  try {
+    const result = await accountRequest(event.submitter?.value || 'login', {
+      name: $('#name').value, password: $('#password').value,
+    });
+    currentName = result.name;
+    $('#password').value = '';
+    enter();
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    buttons.forEach((button) => { button.disabled = false; });
+  }
 });
 
 $('#message-form').addEventListener('submit', (event) => {
   event.preventDefault(); const text = input.value.trim(); if (!text) return;
-  socket.emit('message', { text }, (result) => { if (!result.ok) toast(result.error); });
-  input.value = ''; input.style.height = 'auto'; $('#counter').textContent = '0 / 1200'; socket.emit('typing', false);
+  const draft = input.value;
+  socket.timeout(5000).emit('message', { text }, (error, result) => {
+    if (error || !result.ok) return toast(result?.error || 'Отправка не подтверждена');
+    if (input.value !== draft) return;
+    input.value = '';
+    input.style.height = 'auto';
+    $('#counter').textContent = '0 / 1200';
+    socket.emit('typing', false);
+  });
 });
 
 input.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); $('#message-form').requestSubmit(); } });
@@ -69,7 +100,14 @@ input.addEventListener('input', () => {
 $('#rooms').addEventListener('click', (event) => { const button = event.target.closest('.room'); if (button) join(button.dataset.room); });
 messages.addEventListener('click', (event) => { const button = event.target.closest('.reaction'); if (button) socket.emit('react', { messageId: button.closest('.message').dataset.id, emoji: button.dataset.emoji }); });
 $('#menu').addEventListener('click', () => $('.sidebar').classList.toggle('open'));
-$('#logout').addEventListener('click', () => { localStorage.removeItem('pulse-name'); location.reload(); });
+$('#logout').addEventListener('click', async () => {
+  try {
+    await accountRequest('logout', {});
+    location.reload();
+  } catch (error) {
+    toast(error.message);
+  }
+});
 
 socket.on('message', drawMessage);
 socket.on('presence', ({ online }) => $('#online').textContent = online);
@@ -77,5 +115,26 @@ socket.on('typing', ({ name, active }) => { $('#typing').textContent = active ? 
 socket.on('reaction', ({ messageId, reactions }) => { const target = messages.querySelector(`[data-id="${CSS.escape(messageId)}"] .reactions`); if (target) target.innerHTML = reactionButtons(reactions); });
 socket.on('disconnect', () => toast('Связь потеряна. Переподключаемся…'));
 socket.on('connect', () => { if (!welcome.classList.contains('hidden')) return; join(currentRoom); });
+socket.on('connect_error', (error) => {
+  if (error.message === 'Требуется вход') {
+    app.classList.add('hidden');
+    welcome.classList.remove('hidden');
+    $('#account-status').textContent = 'Войдите снова.';
+  } else {
+    toast(error.message);
+  }
+});
+socket.on('disconnect', (reason) => {
+  if (reason === 'io server disconnect') location.reload();
+});
+
+fetch('/api/account').then(async (response) => {
+  if (!response.ok) throw new Error('Сервис временно недоступен');
+  const account = await response.json();
+  if (account.name) {
+    currentName = account.name;
+    enter();
+  }
+}).catch(() => toast('Не удалось проверить сессию'));
 
 function toast(text) { const node = $('#toast'); node.textContent = text; node.classList.add('show'); setTimeout(() => node.classList.remove('show'), 2400); }

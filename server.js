@@ -3,6 +3,8 @@ import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { Server } from 'socket.io';
+import { mountAuth, sessionAccount, sessionKey } from './auth.js';
+import { openStorage } from './storage.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MAX_MESSAGES = 100;
@@ -11,7 +13,6 @@ const rooms = new Map([
   ['random', seed('random', 'Место для идей, мемов и разговоров не по теме.')],
   ['product', seed('product', 'Обсуждаем продукт и следующие улучшения.')],
 ]);
-const users = new Map();
 
 function seed(room, text) {
   return [{ id: `welcome-${room}`, room, text, name: 'Pulse Bot', color: '#7c5cff', time: Date.now() - 60000, reactions: {} }];
@@ -21,42 +22,83 @@ export function cleanText(value, max = 1200) {
   return typeof value === 'string' ? value.trim().replace(/\s{3,}/g, '  ').slice(0, max) : '';
 }
 
-export function publicRooms() {
-  return [...rooms.entries()].map(([id, messages]) => ({ id, count: messages.length }));
+export async function publicRooms(db) {
+  const { rows } = await db.query('SELECT room, count(*)::integer AS count FROM pulse_messages GROUP BY room');
+  return [...rooms.keys()].map((id) => ({ id, count: 1 + (rows.find((row) => row.room === id)?.count ?? 0) }));
 }
 
-export function createApp() {
+export function createChatServer(db) {
+  const users = new Map();
   const app = express();
+  if (process.env.RENDER === 'true') app.set('trust proxy', 1);
+  app.use(express.json({ limit: '4kb' }));
   app.use(express.static(join(__dirname, 'public')));
-  app.get('/api/health', (_req, res) => res.json({ status: 'ok', users: users.size, rooms: rooms.size }));
-  app.get('/api/rooms', (_req, res) => res.json(publicRooms()));
-  return app;
-}
-
-export function createChatServer() {
-  const app = createApp();
   const httpServer = createServer(app);
-  const io = new Server(httpServer, { cors: { origin: false }, maxHttpBufferSize: 8192 });
+  const io = new Server(httpServer, { maxHttpBufferSize: 8192 });
+  mountAuth(app, db, (key) => io.in(`session:${key}`).disconnectSockets(true));
+  app.get('/api/health', async (_req, res) => {
+    await db.query('SELECT 1');
+    res.json({ status: 'ok', users: users.size, rooms: rooms.size });
+  });
+  app.get('/api/rooms', async (_req, res) => res.json(await publicRooms(db)));
+  app.use((error, _req, res, _next) => {
+    if (error.status === 400 || error.status === 413) {
+      return res.status(error.status).json({ error: 'Некорректный запрос' });
+    }
+    console.error('HTTP request failed:', error.code);
+    res.status(503).json({ error: 'Сервис временно недоступен' });
+  });
+
+  io.use(async (socket, next) => {
+    try {
+      const origin = socket.handshake.headers.origin;
+      if (origin && new URL(origin).host !== socket.handshake.headers.host) {
+        return next(new Error('Origin denied'));
+      }
+      const key = sessionKey(socket.handshake.headers);
+      const account = await sessionAccount(db, key);
+      if (!account) return next(new Error('Требуется вход'));
+      socket.data.account = account;
+      socket.data.sessionKey = key;
+      next();
+    } catch {
+      next(new Error('Сервис временно недоступен'));
+    }
+  });
+
+  const handle = (fn) => async (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    try {
+      await fn(payload, reply);
+    } catch (error) {
+      console.error('Chat action failed:', error.code);
+      reply({ ok: false, error: 'Сервис временно недоступен' });
+    }
+  };
 
   const sendPresence = () => io.emit('presence', { online: users.size });
 
   io.on('connection', (socket) => {
-    socket.on('join', (payload, ack) => {
-      const { name, room: requestedRoom } = payload ?? {};
-      const reply = typeof ack === 'function' ? ack : () => {};
+    socket.join(`session:${socket.data.sessionKey}`);
+    const expires = setTimeout(() => socket.disconnect(true),
+      Math.max(0, socket.data.account.expires_at.getTime() - Date.now()));
+    expires.unref();
+    socket.on('join', handle(async (payload, reply) => {
+      const { room: requestedRoom } = payload ?? {};
       const room = rooms.has(requestedRoom) ? requestedRoom : 'general';
-      const safeName = cleanText(name, 24) || 'Гость';
+      const { rows } = await db.query(
+        'SELECT body FROM pulse_messages WHERE room = $1 ORDER BY sequence DESC LIMIT $2', [room, MAX_MESSAGES],
+      );
       const previous = users.get(socket.id);
       if (previous) socket.leave(previous.room);
-      users.set(socket.id, { name: safeName, room });
+      users.set(socket.id, { name: socket.data.account.name, room });
       socket.join(room);
-      reply({ ok: true, room, messages: rooms.get(room) });
+      reply({ ok: true, room, messages: [...rooms.get(room), ...rows.reverse().map(({ body }) => body)] });
       sendPresence();
-    });
+    }));
 
-    socket.on('message', (payload, ack) => {
+    socket.on('message', handle(async (payload, reply) => {
       const { text } = payload ?? {};
-      const reply = typeof ack === 'function' ? ack : () => {};
       const user = users.get(socket.id);
       const safeText = cleanText(text);
       if (!user || !safeText) return reply({ ok: false, error: 'Пустое сообщение' });
@@ -64,29 +106,37 @@ export function createChatServer() {
         id: crypto.randomUUID(), room: user.room, text: safeText, name: user.name,
         color: colorFor(user.name), time: Date.now(), reactions: {},
       };
-      const history = rooms.get(user.room);
-      history.push(message);
-      if (history.length > MAX_MESSAGES) history.shift();
+      await db.query('INSERT INTO pulse_messages (id, room, body) VALUES ($1, $2, $3)',
+        [message.id, message.room, message]);
       io.to(user.room).emit('message', message);
       reply({ ok: true, id: message.id });
-    });
+    }));
 
     socket.on('typing', (active) => {
       const user = users.get(socket.id);
       if (user) socket.to(user.room).emit('typing', { name: user.name, active: Boolean(active) });
     });
 
-    socket.on('react', (payload) => {
+    socket.on('react', handle(async (payload) => {
       const { messageId, emoji } = payload ?? {};
       const user = users.get(socket.id);
-      if (!user || !['👍', '❤️', '🔥'].includes(emoji)) return;
-      const message = rooms.get(user.room).find((item) => item.id === messageId);
-      if (!message) return;
-      message.reactions[emoji] = (message.reactions[emoji] || 0) + 1;
-      io.to(user.room).emit('reaction', { messageId, reactions: message.reactions });
-    });
+      if (!user || typeof messageId !== 'string' || !/^[0-9a-f-]{36}$/.test(messageId)
+          || !['👍', '❤️', '🔥'].includes(emoji)) return;
+      const { rows } = await db.query(`
+        UPDATE pulse_messages
+        SET body = jsonb_set(body, ARRAY['reactions', $3],
+          to_jsonb(COALESCE((body->'reactions'->>$3)::integer, 0) + 1))
+        WHERE id = $1 AND room = $2
+        RETURNING body->'reactions' AS reactions
+      `, [messageId, user.room, emoji]);
+      if (rows.length) io.to(user.room).emit('reaction', { messageId, reactions: rows[0].reactions });
+    }));
 
-    socket.on('disconnect', () => { users.delete(socket.id); sendPresence(); });
+    socket.on('disconnect', () => {
+      clearTimeout(expires);
+      users.delete(socket.id);
+      sendPresence();
+    });
   });
 
   return { app, httpServer, io };
@@ -99,7 +149,8 @@ function colorFor(value) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { httpServer } = createChatServer();
+  const db = await openStorage(process.env.DATABASE_URL);
+  const { httpServer } = createChatServer(db);
   const port = Number(process.env.PORT) || 3000;
   httpServer.listen(port, () => console.log(`Pulse is running at http://localhost:${port}`));
 }

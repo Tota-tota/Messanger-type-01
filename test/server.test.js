@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { io as client } from 'socket.io-client';
-import { cleanText, createChatServer, publicRooms } from '../server.js';
+import { cleanText, createChatServer } from '../server.js';
+import { openStorage } from '../storage.js';
 
 test('cleanText trims and limits user input', () => {
   assert.equal(cleanText('  hello   world  '), 'hello  world');
@@ -9,34 +11,88 @@ test('cleanText trims and limits user input', () => {
   assert.equal(cleanText(null), '');
 });
 
-test('default rooms are available', () => {
-  assert.deepEqual(publicRooms().map(({ id }) => id), ['general', 'random', 'product']);
-});
+async function start() {
+  const db = await openStorage(process.env.TEST_DATABASE_URL);
+  const { httpServer, io } = createChatServer(db);
+  await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${httpServer.address().port}`,
+    async close() {
+      await io.close();
+      await db.end();
+    },
+  };
+}
 
-test('health endpoint reports a working server', async () => {
-  const { httpServer } = createChatServer();
-  await new Promise((resolve) => httpServer.listen(0, resolve));
-  const { port } = httpServer.address();
-  const response = await fetch(`http://127.0.0.1:${port}/api/health`);
-  assert.equal(response.status, 200);
-  assert.equal((await response.json()).status, 'ok');
-  await new Promise((resolve) => httpServer.close(resolve));
-});
+async function account(url, action, credentials, cookie) {
+  return fetch(`${url}/api/account/${action}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
+    body: JSON.stringify(credentials),
+  });
+}
 
-test('two clients exchange a real-time message', async () => {
-  const { httpServer } = createChatServer();
-  await new Promise((resolve) => httpServer.listen(0, resolve));
-  const { port } = httpServer.address();
-  const alice = client(`http://127.0.0.1:${port}`);
-  const bob = client(`http://127.0.0.1:${port}`);
-  await Promise.all([alice, bob].map((socket) => new Promise((resolve) => socket.on('connect', resolve))));
-  await Promise.all([
-    new Promise((resolve) => alice.emit('join', { name: 'Alice', room: 'general' }, resolve)),
-    new Promise((resolve) => bob.emit('join', { name: 'Bob', room: 'general' }, resolve)),
-  ]);
-  const received = new Promise((resolve) => bob.once('message', resolve));
-  alice.emit('message', { text: 'Hello, Bob!' });
-  assert.equal((await received).text, 'Hello, Bob!');
-  alice.close(); bob.close();
-  await new Promise((resolve) => httpServer.close(resolve));
+async function connect(url, cookie) {
+  const socket = client(url, { extraHeaders: { Cookie: cookie }, reconnection: false, transports: ['websocket'] });
+  try {
+    await Promise.race([
+      once(socket, 'connect'),
+      once(socket, 'connect_error').then(([error]) => { throw error; }),
+    ]);
+    return socket;
+  } catch (error) {
+    socket.close();
+    throw error;
+  }
+}
+
+test('accounts and delivered messages survive a server restart', { timeout: 20000 }, async () => {
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const alice = { name: `alice_${suffix}`, password: 'local-test-password' };
+  const bob = { name: `bob_${suffix}`, password: 'local-test-password' };
+  const first = await start();
+  let aliceCookie;
+  let messageId;
+  try {
+    assert.equal((await (await fetch(first.url + '/api/health')).json()).status, 'ok');
+    assert.deepEqual((await (await fetch(first.url + '/api/rooms')).json()).map(({ id }) => id),
+      ['general', 'random', 'product']);
+    await assert.rejects(connect(first.url, ''), /Требуется вход/);
+    const registration = await account(first.url, 'register', alice);
+    assert.equal(registration.status, 200);
+    const setCookie = registration.headers.get('set-cookie');
+    assert.match(setCookie, /HttpOnly/i);
+    aliceCookie = setCookie.split(';')[0];
+    assert.equal((await account(first.url, 'register', alice)).status, 409);
+    const bobRegistration = await account(first.url, 'register', bob);
+    assert.equal(bobRegistration.status, 200);
+    const sender = await connect(first.url, aliceCookie);
+    const receiver = await connect(first.url, bobRegistration.headers.get('set-cookie').split(';')[0]);
+    assert.equal((await sender.timeout(2000).emitWithAck('join', { room: 'general', name: bob.name })).ok, true);
+    assert.equal((await receiver.timeout(2000).emitWithAck('join', { room: 'general' })).ok, true);
+    const delivery = once(receiver, 'message');
+    const ack = await sender.timeout(2000).emitWithAck('message', { text: 'Persistent test message' });
+    assert.equal(ack.ok, true);
+    messageId = ack.id;
+    const [message] = await delivery;
+    assert.equal(message.id, messageId);
+    assert.equal(message.name, alice.name);
+    const reaction = once(receiver, 'reaction');
+    sender.emit('react', { messageId, emoji: '👍' });
+    assert.equal((await reaction)[0].reactions['👍'], 1);
+  } finally {
+    await first.close();
+  }
+
+  const second = await start();
+  try {
+    const session = await connect(second.url, aliceCookie);
+    const history = await session.timeout(2000).emitWithAck('join', { room: 'general' });
+    assert.equal(history.messages.find(({ id }) => id === messageId).reactions['👍'], 1);
+    assert.equal((await account(second.url, 'logout', {}, aliceCookie)).status, 200);
+    await assert.rejects(connect(second.url, aliceCookie), /Требуется вход/);
+    assert.equal((await account(second.url, 'login', { ...alice, password: 'wrong-password' })).status, 401);
+    assert.equal((await account(second.url, 'login', alice)).status, 200);
+  } finally {
+    await second.close();
+  }
 });

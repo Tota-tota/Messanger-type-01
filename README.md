@@ -17,7 +17,7 @@ A polished, lightweight team messenger built with Node.js, Express and Socket.IO
 - Responsive desktop and mobile UI
 - Input validation and safe text rendering
 - Health endpoint and automated integration tests
-- Zero configuration: no database or API keys required
+- Registration, sign-in and persistent channel history backed by PostgreSQL
 
 ## Quick start
 
@@ -26,7 +26,7 @@ npm install
 npm start
 ```
 
-Open [http://localhost:3000](http://localhost:3000). To test real-time chat, open a second private window and use another name.
+Set `DATABASE_URL` to a PostgreSQL connection string before starting. Pulse creates its tables on startup. Open [http://localhost:3000](http://localhost:3000), register, and use a private window to test with a second account.
 
 ## Development
 
@@ -35,14 +35,18 @@ npm run dev
 npm test
 ```
 
-The server stores the latest 100 messages per channel in memory, so data resets when the process restarts. This keeps the demo easy to run and deploy. A database can be added later without changing the client protocol.
+Set `TEST_DATABASE_URL` to a separate test database before running `npm test`. The integration test creates accounts and messages in that database.
+
+PostgreSQL keeps messages, reactions, accounts and sessions across app restarts. Each channel initially shows its latest 100 messages. Channels are shared by all registered users.
+
+For Render, add `DATABASE_URL` to the web service environment. Use a dedicated PostgreSQL database and a TLS connection string for remote hosting.
 
 ## Architecture
 
 ```text
 Browser UI  <-- Socket.IO -->  Node.js server
     |                               |
-channels, typing, reactions     in-memory room history
+channels, typing, reactions     PostgreSQL history and accounts
 ```
 
 REST endpoints:

@@ -1,0 +1,27 @@
+import pg from 'pg';
+
+export async function openStorage(connectionString) {
+  if (!connectionString) throw new Error('DATABASE_URL must point to a persistent PostgreSQL database');
+  const pool = new pg.Pool({ connectionString, connectionTimeoutMillis: 10000 });
+  pool.on('error', (error) => console.error('PostgreSQL connection error:', error.code));
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS pulse_accounts (
+        name text PRIMARY KEY, password_hash text NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS pulse_sessions (
+        token_hash text PRIMARY KEY, name text NOT NULL REFERENCES pulse_accounts(name),
+        expires_at timestamptz NOT NULL DEFAULT now() + interval '7 days'
+      );
+      CREATE TABLE IF NOT EXISTS pulse_messages (
+        sequence bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        id uuid UNIQUE NOT NULL, room text NOT NULL, body jsonb NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS pulse_messages_room_sequence ON pulse_messages(room, sequence DESC);
+    `);
+  } catch (error) {
+    await pool.end();
+    throw error;
+  }
+  return pool;
+}
