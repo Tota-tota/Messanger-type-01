@@ -34,12 +34,22 @@ GRANT SELECT, INSERT, UPDATE ON pulse_accounts, pulse_dialogs TO pulse_runtime;
 GRANT SELECT, INSERT, DELETE ON pulse_sessions, pulse_send_requests TO pulse_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON pulse_messages TO pulse_runtime;
 GRANT SELECT, INSERT ON pulse_reaction_votes TO pulse_runtime;
+GRANT SELECT, INSERT, UPDATE ON pulse_invites TO pulse_runtime;
 GRANT USAGE, SELECT ON SEQUENCE pulse_messages_sequence_seq TO pulse_runtime;
 ```
 
 Switch the web process to that role's TLS connection and set
 `PULSE_SKIP_MIGRATIONS=1`. Keep the owner credentials for maintenance only.
 Apply migrations and any new table grants before switching the running commit.
+
+### Invite-only registration
+
+Set `PULSE_INVITE_ADMIN` to the login of an existing account you control. Set
+`PULSE_INVITE_ONLY=1` to require an invitation when creating new accounts.
+The configured account gets an **Приглашения** panel for issuing and revoking
+links. A link is valid for three days and creates one account. Existing users
+can still sign in or recover their accounts. To reopen registration, unset
+`PULSE_INVITE_ONLY` and redeploy. Existing accounts and messages stay intact.
 
 ## Backup and restore drill
 

@@ -3,13 +3,36 @@ import { expect, test } from '@playwright/test';
 
 const password = 'local-browser-test-password';
 
-async function register(page, username) {
-  await page.goto('/');
+async function register(page, username, path = '/') {
+  await page.goto(path);
   await page.locator('#join-form').getByLabel('Логин', { exact: true }).fill(username);
   await page.locator('#join-form').getByLabel('Пароль', { exact: true }).fill(password);
   await page.getByRole('button', { name: 'Создать аккаунт', exact: true }).click();
   await expect(page.locator('#profile-name')).toHaveText(username);
 }
+
+test('an issuer creates a link and a guest can register through it', async ({ browser }) => {
+  const host = await browser.newContext();
+  const recipient = await browser.newContext();
+  try {
+    const issuer = await host.newPage();
+    const guest = await recipient.newPage();
+    const guestName = `invited_${randomUUID().slice(0, 8)}`;
+    await register(issuer, process.env.PULSE_BROWSER_TEST_ISSUER);
+    await issuer.getByRole('button', { name: 'Приглашения', exact: true }).click();
+    await issuer.getByRole('button', { name: 'Создать ссылку', exact: true }).click();
+    await expect(issuer.getByLabel('Новая ссылка')).toHaveValue(/\/#invite=[0-9a-f]{48}$/);
+    const link = await issuer.getByLabel('Новая ссылка').inputValue();
+    await register(guest, guestName, link);
+    await expect(guest).toHaveURL('http://127.0.0.1:4173/');
+    await issuer.getByRole('button', { name: 'Закрыть приглашения' }).click();
+    await issuer.getByRole('button', { name: 'Приглашения', exact: true }).click();
+    await expect(issuer.locator('#invite-list')).toContainText(`@${guestName}`);
+  } finally {
+    await host.close();
+    await recipient.close();
+  }
+});
 
 test('private messages survive connection loss, update live and link to quotes', async ({ browser }) => {
   const suffix = randomUUID().slice(0, 8);
@@ -36,6 +59,11 @@ test('private messages survive connection loss, update live and link to quotes',
     const original = b.locator('.message').filter({ hasText: 'Браузерная проверка' });
     await expect(original).toBeVisible();
     await expect(a.getByText('Прочитано', { exact: true })).toBeVisible();
+    await b.getByRole('button', { name: 'Поиск в чате', exact: true }).click();
+    await b.getByRole('textbox', { name: 'Слово или фраза' }).fill('БРАУЗЕРНАЯ');
+    await b.getByRole('dialog').getByRole('button', { name: 'Найти', exact: true }).click();
+    await b.getByRole('dialog').getByRole('button', { name: /Браузерная проверка/ }).click();
+    await expect(b.locator('.reply-highlight')).toContainText('Браузерная проверка');
     await original.getByRole('button', { name: 'Ответить', exact: true }).click();
     await expect(b.locator('#reply-preview')).toBeVisible();
     await b.getByRole('textbox', { name: 'Текст сообщения' }).fill('Ответ из браузера');

@@ -15,13 +15,13 @@
       <div class="logo"><span>◉</span> Pulse</div>
       <p class="eyebrow">REAL-TIME MESSENGER</p>
       <h1>Разговоры, которые<br><em>двигают вперёд.</em></h1>
-      <p class="intro">Войдите или создайте аккаунт, чтобы присоединиться к чату.</p>
+      <p id="welcome-intro" class="intro">Войдите в Pulse.</p>
       <form id="join-form">
         <label for="name">Логин</label>
         <div class="join-row"><input id="name" minlength="3" maxlength="24" pattern="[A-Za-z0-9_]{3,24}" placeholder="Латинские буквы, цифры или _" autocomplete="username" required></div>
         <label for="password">Пароль</label>
         <div class="join-row"><input id="password" type="password" minlength="8" maxlength="128" autocomplete="current-password" required></div>
-        <div class="join-row"><button value="login">Войти</button><button value="register">Создать аккаунт</button></div>
+        <div class="join-row"><button value="login">Войти</button><button id="register-account" value="register" hidden>Создать аккаунт</button></div>
         <p id="account-status" role="status"></p>
         <button id="recover-account" type="button" class="secondary-button">Восстановить доступ</button>
       </form>
@@ -47,10 +47,11 @@
         <div id="search-results" aria-live="polite"></div>
         <nav id="dialogs" aria-label="Мои диалоги"></nav>
       </section>
+      <button id="open-invites" type="button" class="secondary-button" hidden>Приглашения</button>
       <div class="profile"><div id="avatar" class="avatar"></div><div><strong id="profile-name"></strong><small><i></i> В сети</small></div><button id="account-settings" title="Настройки аккаунта" aria-label="Настройки аккаунта">⚙</button><button id="logout" title="Выйти" aria-label="Выйти">↗</button></div>
     </aside>
     <section class="chat">
-      <header><button id="menu" class="menu">☰</button><div><h2># <span id="room-title">general</span></h2><p id="room-description">Главный канал команды</p></div><div class="header-actions"><span class="live"><i></i> LIVE</span></div></header>
+      <header><button id="menu" class="menu" type="button" aria-label="Открыть меню">☰</button><div><h2># <span id="room-title">general</span></h2><p id="room-description">Главный канал команды</p></div><div class="header-actions"><button id="open-dialog-search" class="secondary-button" type="button" hidden>Поиск в чате</button><span class="live"><i></i> LIVE</span></div></header>
       <button id="older-messages" type="button" hidden>Загрузить более ранние сообщения</button>
       <button id="latest-messages" type="button" class="secondary-button" hidden>К новым сообщениям</button>
       <div id="messages" class="messages" aria-label="Сообщения" tabindex="0"></div>
@@ -62,6 +63,36 @@
       <form id="message-form" class="composer"><textarea id="message-input" aria-label="Текст сообщения" rows="1" maxlength="1200" placeholder="Сообщение в #general"></textarea><span id="counter">0 / 1200</span><button class="send" aria-label="Отправить">↑</button></form>
     </section>
   </main>
+  <dialog id="dialog-search" class="feature-dialog" aria-labelledby="dialog-search-title">
+    <div class="feature-dialog-heading">
+      <h3 id="dialog-search-title">Поиск в чате</h3>
+      <form method="dialog"><button class="secondary-button" aria-label="Закрыть поиск">×</button></form>
+    </div>
+    <form id="dialog-search-form" class="feature-form-row">
+      <input id="dialog-query" aria-label="Слово или фраза" placeholder="Слово или фраза" minlength="2" maxlength="120" required>
+      <button class="secondary-button" type="submit">Найти</button>
+    </form>
+    <p id="dialog-search-status" role="status"></p>
+    <ul id="dialog-search-matches" class="feature-results"></ul>
+    <button id="dialog-search-more" class="secondary-button" type="button" hidden>Ещё результаты</button>
+  </dialog>
+  <dialog id="invite-dialog" class="feature-dialog" aria-labelledby="invite-dialog-title">
+    <div class="feature-dialog-heading">
+      <h3 id="invite-dialog-title">Приглашения</h3>
+      <form method="dialog"><button class="secondary-button" aria-label="Закрыть приглашения">×</button></form>
+    </div>
+    <p>По ссылке можно создать один аккаунт. Ссылка действует три дня.</p>
+    <button id="create-invite" class="secondary-button" type="button">Создать ссылку</button>
+    <div id="invite-link-panel" hidden>
+      <label for="invite-link">Новая ссылка</label>
+      <div class="feature-form-row">
+        <input id="invite-link" readonly>
+        <button id="copy-invite" class="secondary-button" type="button">Копировать</button>
+      </div>
+    </div>
+    <p id="invite-status" role="status"></p>
+    <ul id="invite-list" class="feature-results"></ul>
+  </dialog>
   <dialog id="account-dialog" aria-labelledby="account-dialog-title">
     <form id="account-settings-form">
       <h3 id="account-dialog-title"></h3>

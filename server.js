@@ -137,7 +137,7 @@ export function createChatServer(db) {
   };
   const budgets = new Map([
     ['message', 60], ['message:edit', 60], ['message:delete', 40], ['react', 60],
-    ['user:search', 30], ['dialog:open', 40], ['dialog:history', 60], ['dialog:around', 30],
+    ['user:search', 30], ['dialog:open', 40], ['dialog:history', 60], ['dialog:around', 30], ['dialog:search', 25],
     ['dialogs:list', 160], ['dialog:read', 120], ['typing', 160], ['join', 40],
   ]);
 
@@ -315,6 +315,26 @@ export function createChatServer(db) {
       reply({ ok: true, ...page });
     }));
 
+    socket.on('dialog:search', handle(async (payload, reply) => {
+      const dialog = users.get(socket.id);
+      const { room, before = null } = payload ?? {};
+      const query = typeof payload?.query === 'string' ? payload.query.trim() : '';
+      if (!dialog?.peer || room !== dialog.room) return reply({ ok: false, error: 'Откройте нужный диалог' });
+      if (query.length < 2 || query.length > 120 || query.includes('\0') ||
+          before !== null && (typeof before !== 'string' || !/^[1-9][0-9]{0,18}$/.test(before) || BigInt(before) > MAX_SEQUENCE)) {
+        return reply({ ok: false, error: 'Введите от 2 до 120 символов' });
+      }
+      const { rows } = await db.query(`
+        SELECT id, sequence, body->>'name' AS name, body->>'time' AS time,
+          substr(body->>'text', greatest(1, strpos(lower(body->>'text'), lower($2)) - 48), 180) AS excerpt
+        FROM pulse_messages
+        WHERE room = $1 AND ($3::bigint IS NULL OR sequence < $3) AND strpos(lower(body->>'text'), lower($2)) > 0
+        ORDER BY sequence DESC LIMIT 21
+      `, [room, query, before]);
+      if (dialog !== users.get(socket.id)) return reply({ ok: false });
+      reply({ ok: true, matches: rows.slice(0, 20), nextCursor: rows.length > 20 ? rows[19].sequence : null });
+    }));
+
     socket.on('dialog:read', handle(async (payload, reply) => {
       const dialog = users.get(socket.id);
       const { room, messageId } = payload ?? {};
@@ -475,6 +495,16 @@ function colorFor(value) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const db = await openStorage(process.env.DATABASE_URL, { runMigrations: process.env.PULSE_SKIP_MIGRATIONS !== '1' });
+  if (process.env.PULSE_INVITE_ONLY === '1') {
+    try {
+      const issuer = process.env.PULSE_INVITE_ADMIN?.trim().toLowerCase() ?? '';
+      const account = await db.query('SELECT 1 FROM pulse_accounts WHERE name = $1', [issuer]);
+      if (!account.rowCount) throw new Error('PULSE_INVITE_ADMIN must be an existing Pulse account');
+    } catch (error) {
+      await db.end();
+      throw error;
+    }
+  }
   const { httpServer, io } = createChatServer(db);
   const clean = () => db.query(`
     DELETE FROM pulse_sessions WHERE expires_at <= now();

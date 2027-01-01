@@ -147,6 +147,14 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     assert.ok(around.ok);
     assert.equal(around.messages.at(-1).id, directId);
     assert.equal((await call(outsider, 'dialog:around', { room: recent.room, messageId: directId })).ok, false);
+    const found = await call(receiver, 'dialog:search', { room: recent.room, query: 'HISTORY ITEM' });
+    assert.equal(found.matches.length, 20);
+    assert.ok(found.nextCursor);
+    const nextMatches = await call(receiver, 'dialog:search', { room: recent.room, query: 'history item', before: found.nextCursor });
+    assert.equal(new Set([...found.matches, ...nextMatches.matches].map(({ id }) => id)).size, 40);
+    assert.equal((await call(outsider, 'dialog:search', { room: recent.room, query: 'history item' })).ok, false);
+    const oldMessage = await call(receiver, 'dialog:search', { room: recent.room, query: 'Private restart check' });
+    assert.deepEqual(oldMessage.matches.map(({ id }) => id), [directId]);
     assert.equal((await call(outsider, 'message', { text: 'Cross-dialog quote', replyTo: directId })).ok, false);
     const liveQuote = once(sender, 'message');
     const quoted = await call(receiver, 'message', { text: 'Reply to an old message', replyTo: directId });
@@ -201,6 +209,58 @@ test('accounts and delivered messages survive a server restart', { timeout: 2000
     assert.equal((await account(second.url, 'login', alice)).status, 200);
   } finally {
     await second.close();
+  }
+});
+
+test('invite-only registration authorizes the configured issuer and spends a code once', { timeout: 20000 }, async () => {
+  const originalMode = process.env.PULSE_INVITE_ONLY;
+  const originalAdmin = process.env.PULSE_INVITE_ADMIN;
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const issuer = { name: `issuer_${suffix}`, password: 'invitation-check-password' };
+  const other = { name: `other_${suffix}`, password: 'invitation-check-password' };
+  delete process.env.PULSE_INVITE_ONLY;
+  delete process.env.PULSE_INVITE_ADMIN;
+  let bootstrap;
+  let server;
+  try {
+    bootstrap = await start();
+    const issuedAccount = await account(bootstrap.url, 'register', issuer);
+    const otherAccount = await account(bootstrap.url, 'register', other);
+    assert.equal(issuedAccount.status, 200);
+    assert.equal(otherAccount.status, 200);
+    const issuerCookie = issuedAccount.headers.get('set-cookie').split(';')[0];
+    const otherCookie = otherAccount.headers.get('set-cookie').split(';')[0];
+    await bootstrap.close();
+    bootstrap = null;
+    process.env.PULSE_INVITE_ONLY = '1';
+    process.env.PULSE_INVITE_ADMIN = issuer.name;
+    server = await start();
+    assert.equal((await account(server.url, 'register', { ...other, name: `new_${suffix}` })).status, 403);
+    assert.equal((await account(server.url, 'invite-create', {}, otherCookie)).status, 403);
+    const issue = () => account(server.url, 'invite-create', {}, issuerCookie);
+    const created = await issue();
+    assert.equal(created.status, 201);
+    const { inviteCode } = await created.json();
+    assert.match(inviteCode, /^[0-9a-f]{48}$/);
+    const tryRegister = (prefix, candidate) => account(server.url, 'register', {
+      name: `${prefix}_${suffix}`, password: issuer.password, inviteCode: candidate,
+    });
+    const draws = await Promise.all([tryRegister('first', inviteCode), tryRegister('second', inviteCode)]);
+    assert.deepEqual(draws.map(({ status }) => status).sort(), [200, 403]);
+    const listed = async () => (await (await account(server.url, 'invite-list', {}, issuerCookie)).json()).invites;
+    assert.equal((await listed())[0].status, 'used');
+    assert.equal((await server.db.query('SELECT 1 FROM pulse_invites WHERE token_hash = $1', [inviteCode])).rowCount, 0);
+    const toRevoke = await (await issue()).json();
+    const active = (await listed()).find(({ status }) => status === 'active');
+    assert.equal((await account(server.url, 'invite-revoke', { id: active.id }, issuerCookie)).status, 200);
+    assert.equal((await tryRegister('revoked', toRevoke.inviteCode)).status, 403);
+    assert.equal((await listed()).find(({ id }) => id === active.id).status, 'revoked');
+    assert.equal((await account(server.url, 'login', other)).status, 200);
+  } finally {
+    if (bootstrap) await bootstrap.close();
+    if (server) await server.close();
+    if (originalMode === undefined) delete process.env.PULSE_INVITE_ONLY; else process.env.PULSE_INVITE_ONLY = originalMode;
+    if (originalAdmin === undefined) delete process.env.PULSE_INVITE_ADMIN; else process.env.PULSE_INVITE_ADMIN = originalAdmin;
   }
 });
 

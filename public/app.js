@@ -4,6 +4,12 @@ const welcome = $('#welcome');
 const app = $('#app');
 const messages = $('#messages');
 const input = $('#message-input');
+const searchDialog = $('#dialog-search');
+const invitationDialog = $('#invite-dialog');
+const fragment = new URLSearchParams(location.hash.slice(1));
+const rawInvite = fragment.get('invite') || '';
+let inviteCode = /^[0-9a-f]{48}$/i.test(rawInvite) ? rawInvite : null;
+let inviteOnly = false;
 let currentRoom = 'general';
 let currentPeer = null;
 let navigation = 0;
@@ -150,6 +156,7 @@ function join(room, peer = null) {
       messageChanges.clear();
       setReplyDraft(null);
       if (messageManagement.open) messageManagement.close();
+      if (searchDialog.open) searchDialog.close();
       input.value = '';
       input.style.height = 'auto';
       $('#counter').textContent = '0 / 1200';
@@ -157,6 +164,7 @@ function join(room, peer = null) {
     }
     currentRoom = result.room;
     currentPeer = result.peer;
+    $('#open-dialog-search').hidden = !currentPeer;
     if (currentPeer && result.readThrough !== null) saveReceipt(currentRoom, result.readThrough);
     pendingRead = null;
     historyCursor = result.nextCursor;
@@ -243,16 +251,20 @@ messages.addEventListener('click', async (event) => {
     return;
   }
   const quote = event.target.closest('.message-quote');
-  if (!quote || quote.disabled || opening || olderButton.disabled) return;
+  if (quote && !quote.disabled) await jumpToMessage(quote.dataset.original);
+});
+
+async function jumpToMessage(messageId) {
+  if (!currentPeer || opening || olderButton.disabled) return;
   const request = navigation;
   const jump = ++jumpRequest;
-  const selector = `[data-id="${CSS.escape(quote.dataset.original)}"]`;
+  const selector = `[data-id="${CSS.escape(messageId)}"]`;
   let original = messages.querySelector(selector);
   if (!original) {
     olderButton.disabled = true;
     try {
-      const result = await socket.timeout(8000).emitWithAck('dialog:around', { room: currentRoom, messageId: quote.dataset.original });
-      if (request !== navigation || jump !== jumpRequest || quote.disabled) return;
+      const result = await socket.timeout(8000).emitWithAck('dialog:around', { room: currentRoom, messageId });
+      if (request !== navigation || jump !== jumpRequest) return;
       if (!result?.ok) return toast(result?.error || 'Исходное сообщение недоступно');
       historicalView = true;
       latestButton.hidden = false;
@@ -274,6 +286,76 @@ messages.addEventListener('click', async (event) => {
   original.tabIndex = -1;
   original.focus({ preventScroll: true });
   original.scrollIntoView({ block: 'center' });
+}
+
+let searchRequest = 0;
+let searchedQuery = '';
+let searchCursor = null;
+const searchMatches = $('#dialog-search-matches');
+const searchStatus = $('#dialog-search-status');
+const moreMatches = $('#dialog-search-more');
+$('#open-dialog-search').addEventListener('click', () => {
+  if (!currentPeer || opening) return;
+  searchedQuery = '';
+  searchCursor = null;
+  $('#dialog-query').value = '';
+  searchMatches.replaceChildren();
+  searchStatus.textContent = '';
+  moreMatches.hidden = true;
+  searchDialog.showModal();
+  $('#dialog-query').focus();
+});
+searchDialog.addEventListener('close', () => { searchRequest++; });
+
+async function searchConversation(append = false) {
+  if (!currentPeer || !socket.connected || opening || append && !searchCursor) return;
+  const query = append ? searchedQuery : $('#dialog-query').value.trim();
+  if (query.length < 2) {
+    searchStatus.textContent = 'Введите хотя бы два символа';
+    return;
+  }
+  const request = ++searchRequest;
+  const room = currentRoom;
+  const before = append ? searchCursor : null;
+  if (!append) {
+    searchMatches.replaceChildren();
+    searchCursor = null;
+  }
+  moreMatches.hidden = true;
+  searchStatus.textContent = 'Ищем…';
+  try {
+    const result = await socket.timeout(8000).emitWithAck('dialog:search', { room, query, before });
+    if (request !== searchRequest || !searchDialog.open || room !== currentRoom) return;
+    if (!result?.ok) throw new Error(result?.error || 'Поиск недоступен');
+    searchedQuery = query;
+    searchCursor = result.nextCursor;
+    for (const match of result.matches) {
+      const item = node('li');
+      const resultButton = node('button', 'secondary-button feature-result');
+      resultButton.type = 'button';
+      resultButton.dataset.searchMessage = match.id;
+      resultButton.append(node('small', null, `@${match.name} · ${time(Number(match.time))}`), node('span', null, match.excerpt));
+      item.append(resultButton);
+      searchMatches.append(item);
+    }
+    searchStatus.textContent = searchMatches.children.length ? '' : 'Сообщения не найдены';
+  } catch (error) {
+    if (request === searchRequest) searchStatus.textContent = error.message;
+  } finally {
+    if (request === searchRequest) moreMatches.hidden = !searchCursor;
+  }
+}
+
+$('#dialog-search-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  void searchConversation();
+});
+moreMatches.addEventListener('click', () => searchConversation(true));
+searchMatches.addEventListener('click', (event) => {
+  const item = event.target.closest('[data-search-message]');
+  if (!item) return;
+  searchDialog.close();
+  void jumpToMessage(item.dataset.searchMessage);
 });
 
 function showPeers(container, names, unreadByPeer = new Map()) {
@@ -336,8 +418,9 @@ for (const container of [$('#search-results'), $('#dialogs')]) {
   });
 }
 
-function enter() {
+function enter(canInvite = false) {
   welcome.classList.add('hidden'); app.classList.remove('hidden');
+  $('#open-invites').hidden = !canInvite;
   $('#profile-name').textContent = currentName; $('#avatar').textContent = initials(currentName);
   socket.connect();
   input.focus();
@@ -351,6 +434,94 @@ async function accountRequest(action, payload) {
   if (!response.ok) throw new Error(result.error || 'Запрос не выполнен');
   return result;
 }
+
+function showRegistration() {
+  $('#register-account').hidden = inviteOnly && !inviteCode;
+  $('#welcome-intro').textContent = inviteCode
+    ? 'У вас есть приглашение. Выберите логин и пароль для нового аккаунта.'
+    : inviteOnly ? 'Войдите в Pulse. Для создания аккаунта нужна ссылка-приглашение.'
+      : 'Войдите или создайте аккаунт, чтобы присоединиться к чату.';
+}
+
+const inviteStatus = $('#invite-status');
+const inviteLink = $('#invite-link');
+let inviteBusy = false;
+function setInviteBusy(value) {
+  inviteBusy = value;
+  invitationDialog.querySelectorAll('#create-invite, [data-revoke-invite]').forEach((button) => { button.disabled = value; });
+}
+
+async function loadInvites() {
+  const { invites } = await accountRequest('invite-list', {});
+  if (!invitationDialog.open) return;
+  const labels = { active: 'Действует', used: 'Использовано', revoked: 'Отозвано', expired: 'Истекло' };
+  const date = new Intl.DateTimeFormat('ru', { dateStyle: 'short', timeStyle: 'short' });
+  $('#invite-list').replaceChildren(...invites.map((invite) => {
+    const row = node('li', 'invite-item');
+    const summary = node('div');
+    summary.append(node('div', null, labels[invite.status]),
+      node('small', null, invite.usedBy ? `Аккаунт @${invite.usedBy}` : `До ${date.format(new Date(invite.expiresAt))}`));
+    row.append(summary);
+    if (invite.status === 'active') {
+      const revoke = node('button', 'secondary-button', 'Отозвать');
+      revoke.type = 'button';
+      revoke.dataset.revokeInvite = invite.id;
+      row.append(revoke);
+    }
+    return row;
+  }));
+}
+
+async function manageInvites(work) {
+  if (inviteBusy) return;
+  setInviteBusy(true);
+  inviteStatus.textContent = '';
+  try {
+    await work();
+    await loadInvites();
+  } catch (error) {
+    inviteStatus.textContent = error.message;
+  } finally {
+    setInviteBusy(false);
+  }
+}
+
+$('#open-invites').addEventListener('click', () => {
+  invitationDialog.showModal();
+  $('#invite-list').replaceChildren();
+  void manageInvites(async () => {});
+});
+invitationDialog.addEventListener('close', () => {
+  inviteLink.value = '';
+  $('#invite-link-panel').hidden = true;
+});
+$('#create-invite').addEventListener('click', () => manageInvites(async () => {
+  const { inviteCode: issued } = await accountRequest('invite-create', {});
+  if (!invitationDialog.open) return;
+  const link = new URL('/', location.origin);
+  link.hash = new URLSearchParams({ invite: issued }).toString();
+  inviteLink.value = link.href;
+  $('#invite-link-panel').hidden = false;
+}));
+$('#copy-invite').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(inviteLink.value);
+    inviteStatus.textContent = 'Ссылка скопирована';
+  } catch {
+    inviteLink.focus();
+    inviteLink.select();
+    inviteStatus.textContent = 'Скопируйте выделенную ссылку';
+  }
+});
+$('#invite-list').addEventListener('click', (event) => {
+  const item = event.target.closest('[data-revoke-invite]');
+  if (!item) return;
+  void manageInvites(async () => {
+    await accountRequest('invite-revoke', { id: item.dataset.revokeInvite });
+    inviteLink.value = '';
+    $('#invite-link-panel').hidden = true;
+  });
+});
 
 const accountDialog = $('#account-dialog');
 let recoveryMode = false;
@@ -437,12 +608,19 @@ $('#join-form').addEventListener('submit', async (event) => {
   const status = $('#account-status');
   status.textContent = '';
   try {
-    const result = await accountRequest(event.submitter?.value || 'login', {
+    const action = event.submitter?.value || 'login';
+    const result = await accountRequest(action, {
       name: $('#name').value, password: $('#password').value,
+      ...(action === 'register' && inviteCode ? { inviteCode } : {}),
     });
     currentName = result.name;
     $('#password').value = '';
-    enter();
+    if (action === 'register' && inviteCode) {
+      inviteCode = null;
+      history.replaceState(null, '', location.pathname + location.search);
+      showRegistration();
+    }
+    enter(result.canInvite);
   } catch (error) {
     status.textContent = error.message;
   } finally {
@@ -628,9 +806,11 @@ socket.on('disconnect', (reason) => {
 fetch('/api/account').then(async (response) => {
   if (!response.ok) throw new Error('Сервис временно недоступен');
   const account = await response.json();
+  inviteOnly = account.inviteOnly;
+  showRegistration();
   if (account.name) {
     currentName = account.name;
-    enter();
+    enter(account.canInvite);
   }
 }).catch(() => toast('Не удалось проверить сессию'));
 
