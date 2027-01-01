@@ -5,7 +5,8 @@ on:
   schedule:
     - cron: '37 */6 * * *'
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   health:
@@ -13,9 +14,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - name: Check Render and PostgreSQL
-        run: |
-          set -euo pipefail
-          curl --fail --silent --show-error --max-time 100 --retry 1 --retry-max-time 160 \
-            https://pulse-chat-tota.onrender.com/api/health |
-            jq -e '.status == "ok"'
+        env:
+          PULSE_RUN_PUBLIC_CHECK: '1'
+        run: node scripts/check-public.js
