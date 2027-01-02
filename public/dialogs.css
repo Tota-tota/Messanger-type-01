@@ -132,6 +132,16 @@
 #invite-link-panel { margin-top: .7rem; }
 #open-invites { margin: .5rem 0; }
 #open-dialog-search { margin-right: .45rem; }
+#dialog-block-controls:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5rem;
+  padding: .35rem 1rem;
+}
+#toggle-dialog-block { font-size: .75rem; }
+#dialog-block-status { color: #c1afd9; font-size: .8rem; }
+.message button:disabled, .composer button:disabled { opacity: .5; cursor: default; }
 @media (max-width: 540px) {
   .header-actions .live { display: none; }
   #open-dialog-search { margin-right: 0; white-space: nowrap; font-size: .75rem; }

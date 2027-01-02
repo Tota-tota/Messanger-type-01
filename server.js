@@ -5,13 +5,14 @@ import { dirname, join } from 'node:path';
 import { Server } from 'socket.io';
 import helmet from 'helmet';
 import { mountAuth, sessionAccount, sessionKey } from './auth.js';
-import { openStorage } from './storage.js';
+import { openStorage, transaction } from './storage.js';
 import { fixedWindow } from './limits.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MAX_MESSAGES = 100;
 const MAX_SEQUENCE = 9223372036854775807n;
 const messageIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const blockedMessage = { ok: false, code: 'dialog_unavailable', error: 'Отправка в этот диалог недоступна' };
 const rooms = new Map([
   ['general', seed('general', 'Добро пожаловать в Pulse! Здесь начинается общение команды.')],
   ['random', seed('random', 'Место для идей, мемов и разговоров не по теме.')],
@@ -32,6 +33,28 @@ export async function publicRooms(db) {
     [[...rooms.keys()]],
   );
   return [...rooms.keys()].map((id) => ({ id, count: 1 + (rows.find((row) => row.room === id)?.count ?? 0) }));
+}
+
+async function blockState(db, { name, peer }) {
+  if (!peer) return { blockedByYou: false, canSend: true };
+  const { rows } = await db.query(`
+    SELECT blocker FROM pulse_blocks
+    WHERE (blocker = $1 AND blocked = $2) OR (blocker = $2 AND blocked = $1)
+  `, [name, peer]);
+  return { blockedByYou: rows.some(({ blocker }) => blocker === name), canSend: rows.length === 0 };
+}
+
+async function lockPrivateDialog(db, room) {
+  await db.query('SELECT room FROM pulse_dialogs WHERE room = $1 FOR UPDATE', [room]);
+}
+
+function writeToDialog(db, dialog, write) {
+  if (!dialog.peer) return write(db);
+  return transaction(db, async (client) => {
+    await lockPrivateDialog(client, dialog.room);
+    if (!(await blockState(client, dialog)).canSend) return null;
+    return write(client);
+  });
 }
 
 export function createChatServer(db) {
@@ -139,6 +162,7 @@ export function createChatServer(db) {
     ['message', 60], ['message:edit', 60], ['message:delete', 40], ['react', 60],
     ['user:search', 30], ['dialog:open', 40], ['dialog:history', 60], ['dialog:around', 30], ['dialog:search', 25],
     ['dialogs:list', 160], ['dialog:read', 120], ['typing', 160], ['join', 40],
+    ['dialog:block-state', 120], ['dialog:set-block', 20],
   ]);
 
   io.on('connection', (socket) => {
@@ -223,6 +247,7 @@ export function createChatServer(db) {
         `, [room, name]);
         readThrough = rows[0].through;
       }
+      const permissions = await blockState(db, { name, peer });
       if (!socket.connected || version !== joinVersion) return reply({ ok: false });
       const previous = users.get(socket.id);
       if (previous && previous.room !== room) socket.leave(previous.room);
@@ -230,7 +255,7 @@ export function createChatServer(db) {
       reply({
         ok: true, room, peer,
         messages: [...(rooms.get(room) ?? []), ...page.messages],
-        nextCursor: page.nextCursor, readThrough, online: onlineCount(),
+        nextCursor: page.nextCursor, readThrough, online: onlineCount(), ...permissions,
       });
       sendPresence();
     }
@@ -285,6 +310,35 @@ export function createChatServer(db) {
         [room, first, second],
       );
       await joinRoom(room, peer, version, reply);
+    }));
+
+    socket.on('dialog:block-state', handle(async (payload, reply) => {
+      const dialog = users.get(socket.id);
+      if (!dialog?.peer || payload?.room !== dialog.room) return reply({ ok: false });
+      const permissions = await blockState(db, dialog);
+      if (dialog !== users.get(socket.id)) return reply({ ok: false });
+      reply({ ok: true, ...permissions });
+    }));
+
+    socket.on('dialog:set-block', handle(async (payload, reply) => {
+      const dialog = users.get(socket.id);
+      if (!dialog?.peer || payload?.room !== dialog.room || typeof payload.blocked !== 'boolean') {
+        return reply({ ok: false, error: 'Откройте личный диалог' });
+      }
+      const applied = await transaction(db, async (client) => {
+        await lockPrivateDialog(client, dialog.room);
+        if (!socket.connected || dialog !== users.get(socket.id)) return false;
+        if (payload.blocked) {
+          await client.query('INSERT INTO pulse_blocks (blocker, blocked) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+            [name, dialog.peer]);
+        } else {
+          await client.query('DELETE FROM pulse_blocks WHERE blocker = $1 AND blocked = $2', [name, dialog.peer]);
+        }
+        return true;
+      });
+      if (!applied) return reply({ ok: false, error: 'Диалог изменился' });
+      io.to(`account:${name}`).to(`account:${dialog.peer}`).emit('dialog:block-changed', { room: dialog.room });
+      reply({ ok: true });
     }));
 
     socket.on('dialog:history', handle(async (payload, reply) => {
@@ -384,8 +438,9 @@ export function createChatServer(db) {
         message.replyTo = quote.id;
       }
       if (!socket.connected || users.get(socket.id) !== user) return reply({ ok: false, error: 'Чат изменился' });
-      const { rows } = requestId
-        ? await db.query(`
+      const stored = await writeToDialog(db, user, async (client) => {
+        if (!socket.connected || users.get(socket.id) !== user) return { moved: true };
+        return requestId ? client.query(`
           WITH claim AS (
             INSERT INTO pulse_send_requests (author, request_id, message_id, room)
             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING message_id
@@ -393,8 +448,12 @@ export function createChatServer(db) {
           INSERT INTO pulse_messages (id, room, body)
           SELECT message_id, $4, $5 FROM claim RETURNING sequence
         `, [name, requestId, message.id, message.room, message])
-        : await db.query('INSERT INTO pulse_messages (id, room, body) VALUES ($1, $2, $3) RETURNING sequence',
+        : client.query('INSERT INTO pulse_messages (id, room, body) VALUES ($1, $2, $3) RETURNING sequence',
           [message.id, message.room, message]);
+      });
+      if (!stored) return reply(blockedMessage);
+      if (stored.moved) return reply({ ok: false, error: 'Чат изменился' });
+      const { rows } = stored;
       if (!rows.length) {
         const retry = await db.query(
           'SELECT message_id FROM pulse_send_requests WHERE author = $1 AND request_id = $2 AND room = $3',
@@ -416,21 +475,24 @@ export function createChatServer(db) {
             || !messageIdPattern.test(messageId)) {
           return reply({ ok: false, error: 'Сообщение недоступно' });
         }
-        const changed = await action({ room, messageId, peer: dialog.peer, text: cleanText(text) });
+        const changed = await action({ room, messageId, dialog, peer: dialog.peer, text: cleanText(text) });
+        if (changed === null) return reply(blockedMessage);
         if (!changed) return reply({ ok: false, error: 'Сообщение недоступно или текст пуст' });
         reply({ ok: true });
       });
     }
 
-    socket.on('message:edit', ownMessageAction(async ({ room, messageId, text }) => {
+    socket.on('message:edit', ownMessageAction(async ({ room, messageId, text, dialog }) => {
       if (!text) return false;
-      const { rows } = await db.query(`
+      const result = await writeToDialog(db, dialog, (client) => client.query(`
         UPDATE pulse_messages
         SET body = body || jsonb_build_object('text', $4::text,
           'revision', COALESCE((body->>'revision')::integer, 0) + 1)
         WHERE room = $1 AND id = $2 AND body->>'name' = $3
         RETURNING body->>'text' AS text, (body->>'revision')::integer AS revision
-      `, [room, messageId, name, text]);
+      `, [room, messageId, name, text]));
+      if (!result) return null;
+      const { rows } = result;
       if (!rows.length) return false;
       io.to(room).emit('message:edited', { room, messageId, ...rows[0] });
       return true;
@@ -448,17 +510,18 @@ export function createChatServer(db) {
       return true;
     }));
 
-    socket.on('typing', (active) => {
+    socket.on('typing', handle(async (active) => {
       const user = users.get(socket.id);
-      if (user) socket.to(user.room).emit('typing', { room: user.room, name: user.name, active: Boolean(active) });
-    });
+      if (!user || !(await blockState(db, user)).canSend || users.get(socket.id) !== user) return;
+      socket.to(user.room).emit('typing', { room: user.room, name: user.name, active: Boolean(active) });
+    }));
 
     socket.on('react', handle(async (payload, reply) => {
       const { messageId, emoji } = payload ?? {};
       const user = users.get(socket.id);
       if (!user || typeof messageId !== 'string' || !messageIdPattern.test(messageId)
           || !['👍', '❤️', '🔥'].includes(emoji)) return;
-      const { rows } = await db.query(`
+      const result = await writeToDialog(db, user, (client) => client.query(`
         WITH vote AS (
           INSERT INTO pulse_reaction_votes (message_id, author, emoji)
           SELECT id, $4, $3 FROM pulse_messages WHERE id = $1 AND room = $2
@@ -469,7 +532,9 @@ export function createChatServer(db) {
           to_jsonb(COALESCE((body->'reactions'->>$3)::integer, 0) + 1))
         WHERE id IN (SELECT message_id FROM vote)
         RETURNING body->'reactions' AS reactions
-      `, [messageId, user.room, emoji, name]);
+      `, [messageId, user.room, emoji, name]));
+      if (!result) return reply(blockedMessage);
+      const { rows } = result;
       if (rows.length) io.to(user.room).emit('reaction', { room: user.room, messageId, reactions: rows[0].reactions });
       reply({ ok: true, applied: rows.length > 0 });
     }));

@@ -81,6 +81,16 @@ test('private messages survive connection loss, update live and link to quotes',
     await a.getByRole('dialog').getByRole('button', { name: 'Удалить', exact: true }).click();
     await expect(b.locator('.message-quote')).toHaveText('Исходное сообщение удалено');
     await expect(b.locator('.message-quote')).toBeDisabled();
+    await a.getByRole('button', { name: 'Заблокировать', exact: true }).click();
+    await expect(a.getByRole('button', { name: 'Разблокировать', exact: true })).toBeVisible();
+    await expect(b.getByRole('textbox', { name: 'Текст сообщения' })).toBeDisabled();
+    await expect(b.locator('#dialog-block-status')).toHaveText('Отправка в этот диалог недоступна.');
+    await expect(b.getByText('Ответ из браузера', { exact: true })).toBeVisible();
+    await b.reload();
+    await b.locator('#dialogs').getByRole('button', { name: `@${alice}`, exact: true }).click();
+    await expect(b.getByRole('textbox', { name: 'Текст сообщения' })).toBeDisabled();
+    await a.getByRole('button', { name: 'Разблокировать', exact: true }).click();
+    await expect(b.getByRole('textbox', { name: 'Текст сообщения' })).toBeEnabled();
   } finally {
     await sender.close();
     await receiver.close();

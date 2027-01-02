@@ -344,3 +344,69 @@ test('a message sent between the history snapshot and join acknowledgement is de
     await server.close();
   }
 });
+
+test('private blocks stop new contact, preserve history, and persist after restart', { timeout: 20000 }, async () => {
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const accounts = [`block_a_${suffix}`, `block_b_${suffix}`];
+  const first = await start();
+  const cookies = [];
+  const call = (socket, event, data = {}) => socket.timeout(4000).emitWithAck(event, data);
+  let room;
+  let messageId;
+  try {
+    const sockets = [];
+    for (const name of accounts) {
+      const registered = await account(first.url, 'register', { name, password: 'blocking-test-password' });
+      assert.equal(registered.status, 200);
+      const cookie = registered.headers.get('set-cookie').split(';')[0];
+      cookies.push(cookie);
+      sockets.push(await connect(first.url, cookie));
+    }
+    const [a, b] = sockets;
+    const opened = await call(a, 'dialog:open', { peer: accounts[1] });
+    assert.equal(opened.canSend, true);
+    room = opened.room;
+    assert.equal((await call(b, 'dialog:open', { peer: accounts[0] })).ok, true);
+    const initial = await call(b, 'message', { room, text: 'Earlier retained history' });
+    assert.equal(initial.ok, true);
+    messageId = initial.id;
+    const change = once(b, 'dialog:block-changed');
+    assert.equal((await call(a, 'dialog:set-block', { room, blocked: true })).ok, true);
+    assert.equal((await change)[0].room, room);
+    assert.deepEqual(await call(a, 'dialog:block-state', { room }), { ok: true, blockedByYou: true, canSend: false });
+    assert.deepEqual(await call(b, 'dialog:block-state', { room }), { ok: true, blockedByYou: false, canSend: false });
+    assert.equal((await call(b, 'message', { room, text: 'Blocked message' })).code, 'dialog_unavailable');
+    assert.equal((await call(b, 'message', { room, text: 'Blocked reply', replyTo: messageId })).code, 'dialog_unavailable');
+    assert.equal((await call(b, 'message:edit', { room, messageId, text: 'Blocked edit' })).code, 'dialog_unavailable');
+    assert.equal((await call(a, 'react', { messageId, emoji: '👍' })).code, 'dialog_unavailable');
+    assert.equal((await call(b, 'dialog:set-block', { room, blocked: false })).ok, true);
+    assert.equal((await call(b, 'dialog:block-state', { room })).canSend, false);
+    const stored = await first.db.query('SELECT id FROM pulse_messages WHERE room = $1', [room]);
+    assert.deepEqual(stored.rows, [{ id: messageId }]);
+    assert.equal((await call(b, 'join', { room: 'general' })).ok, true);
+    assert.equal((await call(b, 'message', { room: 'general', text: 'Public channel remains available' })).ok, true);
+  } finally {
+    await first.close();
+  }
+
+  const second = await start();
+  try {
+    const a = await connect(second.url, cookies[0]);
+    const b = await connect(second.url, cookies[1]);
+    const restored = await call(a, 'dialog:open', { peer: accounts[1] });
+    assert.equal(restored.blockedByYou, true);
+    assert.equal(restored.messages[0].id, messageId);
+    assert.equal(restored.messages[0].text, 'Earlier retained history');
+    assert.equal((await call(b, 'dialog:open', { peer: accounts[0] })).canSend, false);
+    assert.equal((await call(b, 'dialog:set-block', { room, blocked: true })).ok, true);
+    assert.equal((await call(a, 'dialog:set-block', { room, blocked: false })).ok, true);
+    assert.equal((await call(a, 'dialog:block-state', { room })).canSend, false);
+    assert.equal((await call(b, 'dialog:set-block', { room, blocked: false })).ok, true);
+    const delivered = once(a, 'message');
+    const result = await call(b, 'message', { room, text: 'Allowed after unblocking' });
+    assert.equal(result.ok, true);
+    assert.equal((await delivered)[0].id, result.id);
+  } finally {
+    await second.close();
+  }
+});

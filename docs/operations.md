@@ -35,6 +35,7 @@ GRANT SELECT, INSERT, DELETE ON pulse_sessions, pulse_send_requests TO pulse_run
 GRANT SELECT, INSERT, UPDATE, DELETE ON pulse_messages TO pulse_runtime;
 GRANT SELECT, INSERT ON pulse_reaction_votes TO pulse_runtime;
 GRANT SELECT, INSERT, UPDATE ON pulse_invites TO pulse_runtime;
+GRANT SELECT, INSERT, DELETE ON pulse_blocks TO pulse_runtime;
 GRANT USAGE, SELECT ON SEQUENCE pulse_messages_sequence_seq TO pulse_runtime;
 ```
 

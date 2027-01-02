@@ -12,6 +12,11 @@ let inviteCode = /^[0-9a-f]{48}$/i.test(rawInvite) ? rawInvite : null;
 let inviteOnly = false;
 let currentRoom = 'general';
 let currentPeer = null;
+let canSend = true;
+let blockedByYou = false;
+let blockRequest = 0;
+let blockPending = false;
+const blockButton = $('#toggle-dialog-block');
 let navigation = 0;
 let opening = false;
 let bufferedEvents = [];
@@ -108,6 +113,9 @@ function createMessageElement(message) {
     }
   }
   if (message.revision) showEditedLabel(element);
+  for (const button of element.querySelectorAll('[data-reply], [data-message-action="edit"], .reaction')) {
+    button.disabled = !canSend;
+  }
   return element;
 }
 
@@ -133,6 +141,7 @@ function reactionButtons(reactions = {}) {
     const button = node('button', count ? 'reaction' : 'reaction empty', count ? `${emoji} ${count}` : emoji);
     button.type = 'button';
     button.dataset.emoji = emoji;
+    button.disabled = !canSend;
     return button;
   });
 }
@@ -164,6 +173,7 @@ function join(room, peer = null) {
     }
     currentRoom = result.room;
     currentPeer = result.peer;
+    applyDialogPermissions(result);
     $('#open-dialog-search').hidden = !currentPeer;
     if (currentPeer && result.readThrough !== null) saveReceipt(currentRoom, result.readThrough);
     pendingRead = null;
@@ -185,9 +195,68 @@ function join(room, peer = null) {
       button.classList.toggle('active', button.dataset.room === currentRoom || Boolean(currentPeer && button.dataset.peer === currentPeer));
     });
     $('.sidebar').classList.remove('open');
-    if (currentPeer) refreshDialogs();
+    if (currentPeer) {
+      refreshDialogs();
+      void refreshBlockState();
+    }
   });
 }
+
+function applyDialogPermissions(permissions) {
+  blockedByYou = Boolean(permissions.blockedByYou);
+  canSend = permissions.canSend !== false;
+  $('#dialog-block-controls').hidden = !currentPeer;
+  blockButton.textContent = blockedByYou ? 'Разблокировать' : 'Заблокировать';
+  blockButton.disabled = blockPending;
+  $('#dialog-block-status').textContent = blockedByYou ? 'Вы заблокировали этого пользователя.'
+    : !canSend ? 'Отправка в этот диалог недоступна.' : '';
+  input.disabled = !canSend;
+  $('#message-form .send').disabled = !canSend;
+  if (!canSend) {
+    setReplyDraft(null);
+    $('#typing').textContent = '';
+  }
+  for (const button of messages.querySelectorAll('[data-reply], [data-message-action="edit"], .reaction')) {
+    button.disabled = !canSend;
+  }
+}
+
+async function refreshBlockState() {
+  if (!currentPeer || opening || !socket.connected) return;
+  const request = ++blockRequest;
+  const room = currentRoom;
+  const version = navigation;
+  try {
+    const result = await socket.timeout(8000).emitWithAck('dialog:block-state', { room });
+    if (result?.ok && request === blockRequest && version === navigation && room === currentRoom) {
+      applyDialogPermissions(result);
+    }
+  } catch {
+    // Reopening the conversation refreshes this state. The server still authorizes every write.
+  }
+}
+
+blockButton.addEventListener('click', async () => {
+  if (!currentPeer || opening || blockPending || !socket.connected) return;
+  const version = navigation;
+  blockPending = true;
+  blockButton.disabled = true;
+  try {
+    const result = await socket.timeout(8000).emitWithAck('dialog:set-block', {
+      room: currentRoom, blocked: !blockedByYou,
+    });
+    if (!result?.ok) throw new Error(result?.error || 'Не удалось изменить блокировку');
+  } catch (error) {
+    if (version === navigation) toast(error.message);
+  } finally {
+    blockPending = false;
+    blockButton.disabled = false;
+    await refreshBlockState();
+  }
+});
+socket.on('dialog:block-changed', ({ room }) => {
+  if (room === currentRoom) void refreshBlockState();
+});
 
 function saveReceipt(room, through) {
   const sequence = BigInt(through);
@@ -240,7 +309,7 @@ $('#cancel-reply').addEventListener('click', () => {
 let jumpRequest = 0;
 messages.addEventListener('click', async (event) => {
   const replyButton = event.target.closest('[data-reply]');
-  if (replyButton && currentPeer && !opening) {
+  if (replyButton && currentPeer && canSend && !opening) {
     const element = replyButton.closest('.message');
     setReplyDraft({
       id: replyButton.dataset.reply,
@@ -631,6 +700,7 @@ $('#join-form').addEventListener('submit', async (event) => {
 $('#message-form').addEventListener('submit', (event) => {
   event.preventDefault(); const text = input.value.trim(); if (!text) return;
   if (opening || !socket.connected) return toast('Дождитесь подключения к переписке');
+  if (!canSend) return toast('Отправка в этот диалог недоступна');
   if (sending) return;
   const draft = input.value;
   const destination = currentRoom;
@@ -643,7 +713,10 @@ $('#message-form').addEventListener('submit', (event) => {
   sending = true;
   socket.timeout(8000).emit('message', payload, (error, result) => {
     sending = false;
-    if (error || !result?.ok) return toast(result?.error || 'Отправка не подтверждена. Можно повторить.');
+    if (error || !result?.ok) {
+      if (result?.code === 'dialog_unavailable') void refreshBlockState();
+      return toast(result?.error || 'Отправка не подтверждена. Можно повторить.');
+    }
     if (pendingSend === payload) pendingSend = null;
     if (currentRoom !== destination || input.value !== draft) return;
     if (replyDraft === reply) setReplyDraft(null);
@@ -671,7 +744,7 @@ input.addEventListener('input', () => {
 });
 
 $('#rooms').addEventListener('click', (event) => { const button = event.target.closest('.room'); if (button) join(button.dataset.room); });
-messages.addEventListener('click', (event) => { const button = event.target.closest('.reaction'); if (button) socket.emit('react', { messageId: button.closest('.message').dataset.id, emoji: button.dataset.emoji }); });
+messages.addEventListener('click', (event) => { const button = event.target.closest('.reaction'); if (button && canSend) socket.emit('react', { messageId: button.closest('.message').dataset.id, emoji: button.dataset.emoji }); });
 messages.addEventListener('click', (event) => {
   const button = event.target.closest('[data-message-action]');
   if (!button || !currentPeer || opening) return;

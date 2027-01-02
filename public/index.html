@@ -52,6 +52,10 @@
     </aside>
     <section class="chat">
       <header><button id="menu" class="menu" type="button" aria-label="Открыть меню">☰</button><div><h2># <span id="room-title">general</span></h2><p id="room-description">Главный канал команды</p></div><div class="header-actions"><button id="open-dialog-search" class="secondary-button" type="button" hidden>Поиск в чате</button><span class="live"><i></i> LIVE</span></div></header>
+      <div id="dialog-block-controls" hidden>
+        <button id="toggle-dialog-block" type="button" class="secondary-button">Заблокировать</button>
+        <span id="dialog-block-status" role="status"></span>
+      </div>
       <button id="older-messages" type="button" hidden>Загрузить более ранние сообщения</button>
       <button id="latest-messages" type="button" class="secondary-button" hidden>К новым сообщениям</button>
       <div id="messages" class="messages" aria-label="Сообщения" tabindex="0"></div>

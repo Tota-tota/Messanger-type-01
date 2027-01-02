@@ -25,6 +25,7 @@ A polished, lightweight team messenger built with Node.js, Express and Socket.IO
 - Edit or delete your own private messages with live updates for both participants
 - Reply to a private message and click the quote to jump to the original
 - Search a private conversation and jump directly to a match
+- Block or unblock an account from a private conversation
 - Optional invite-only registration with expiring, single-use links
 
 ## Quick start
